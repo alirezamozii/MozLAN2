@@ -1,0 +1,58 @@
+# MozLAN .gitignore
+
+# ============ Go =============
+*.exe
+*.dll
+*.so
+*.dylib
+*.h
+mozlan_core.dll
+mozlan_core.h
+
+# ============ Flutter =============
+# Build outputs
+ui/build/
+ui/.dart_tool/
+ui/.packages
+mozlan_ui/build/
+mozlan_ui/.dart_tool/
+
+# Generated files
+*.g.dart
+*.freezed.dart
+*.gr.dart
+
+# Dependencies
+ui/.flutter-plugins
+ui/.flutter-plugins-dependencies
+mozlan_ui/.flutter-plugins
+mozlan_ui/.flutter-plugins-dependencies
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.code-workspace
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Android
+*.apk
+*.aab
+*.jks
+ui/android/app/libs/
+
+# ============ Misc =============
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# Local config
+.env
+.env.local
+config.local.json

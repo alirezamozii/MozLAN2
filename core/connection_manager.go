@@ -1,0 +1,789 @@
+﻿package core
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
+	"net"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/crypto/curve25519"
+
+	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun"
+)
+
+type ConnectionState int
+
+const (
+	Disconnected ConnectionState = 0
+	Connecting   ConnectionState = 1
+	Connected    ConnectionState = 2
+	Reconnecting ConnectionState = 3
+	Hosting      ConnectionState = 4
+	ManualReady  ConnectionState = 5 // User has own IP, waiting for input
+)
+
+type ConnectionManager struct {
+	mu            sync.RWMutex
+	CurrentState  ConnectionState
+	device        *device.Device
+	tunDevice     *MonitoredTUN
+	logger        *device.Logger
+	signaling     *SignalingClient
+	myIP          string
+	myPort        int
+	virtualIP     string // Virtual IP for TUN interface (10.88.0.x)
+	
+	// WireGuard Keys
+	privateKey    string
+	publicKey     string
+
+	// Manual Mode
+	manualConn    *net.UDPConn
+	manualStopKA  chan struct{}
+	
+	// Keep-Alive Manager
+	keepalive     *KeepAliveManager
+	
+	// Auto Mode Socket (to prevent leaks)
+	autoSocket    *net.UDPConn
+	
+	// Multi-User Support
+	peers         map[string]*PeerInfo // Key: PeerPublicKey
+}
+
+type PeerInfo struct {
+	IP        string
+	Port      int
+	PublicKey string
+	VirtualIP string // Virtual IP assigned to this peer (10.88.0.x)
+}
+
+func NewConnectionManager() *ConnectionManager {
+	return &ConnectionManager{
+		CurrentState: Disconnected,
+	}
+}
+
+// Initialize creates the TUN device (the "Engine")
+func (cm *ConnectionManager) Initialize() error {
+	interfaceName := "mozlan0"
+	fmt.Printf("[ConnectionManager] Creating TUN device %s...\n", interfaceName)
+	tunDev, err := tun.CreateTUN(interfaceName, device.DefaultMTU)
+	if err != nil {
+		return fmt.Errorf("failed to create TUN: %w", err)
+	}
+	cm.logger = device.NewLogger(device.LogLevelVerbose, fmt.Sprintf("(%s) ", interfaceName))
+	
+	// Apply Monitor Wrapper
+	cm.tunDevice = NewMonitoredTUN(tunDev)
+
+	// Open the device with monitored tun
+	cm.device = device.NewDevice(cm.tunDevice, conn.NewDefaultBind(), cm.logger)
+
+	if err := cm.device.Up(); err != nil {
+		tunDev.Close()
+		return fmt.Errorf("failed to bring up device: %w", err)
+	}
+	
+	// Generate Keys
+	if err := cm.generateKeys(); err != nil {
+		return fmt.Errorf("failed to generate keys: %w", err)
+	}
+	fmt.Printf("[ConnectionManager] My Public Key: %s\n", cm.publicKey)
+	
+	// Configure Local Interface (Private Key + IP)
+	// Assign virtual IP for the tunnel (10.88.0.1 for host, 10.88.0.2 for peer)
+	uapi := fmt.Sprintf("private_key=%s\n", cm.privateKey)
+	if err := cm.device.IpcSet(uapi); err != nil {
+		return fmt.Errorf("failed to set private key: %w", err)
+	}
+	
+	// Assign IP address to TUN interface using Windows netsh
+	// This creates the virtual network that games/apps can use
+	virtualIP := "10.88.0.1" // Host will be .1, peer will be .2
+	cm.virtualIP = virtualIP
+	
+	// Configure IP on Windows
+	err = cm.configureWindowsIP(interfaceName, virtualIP)
+	if err != nil {
+		fmt.Printf("[Warning] Failed to configure IP: %v\n", err)
+		// Continue anyway, WireGuard crypto layer will work
+	}
+	
+	cm.peers = make(map[string]*PeerInfo)
+	
+	// Start reconnection monitor
+	cm.StartReconnectionMonitor()
+	
+	return nil
+}
+
+func (cm *ConnectionManager) configureWindowsIP(interfaceName, ip string) error {
+	// Use netsh to configure IP on Windows
+	// netsh interface ip set address "mozlan0" static 10.88.0.1 255.255.255.0
+	cmd := exec.Command("netsh", "interface", "ip", "set", "address", 
+		interfaceName, "static", ip, "255.255.255.0")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("netsh failed: %v, output: %s", err, output)
+	}
+	fmt.Printf("[ConnectionManager] Virtual IP %s assigned to %s\n", ip, interfaceName)
+	
+	// Enable IP forwarding if this is the host (10.88.0.1)
+	if ip == "10.88.0.1" {
+		cm.enableIPForwarding(interfaceName)
+	}
+	
+	return nil
+}
+
+func (cm *ConnectionManager) enableIPForwarding(interfaceName string) {
+	// Enable IP forwarding on Windows for Star topology
+	// This allows the host to forward packets between peers
+	cmd := exec.Command("netsh", "interface", "ipv4", "set", "interface", 
+		interfaceName, "forwarding=enabled")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		fmt.Printf("[Warning] Failed to enable IP forwarding: %v, output: %s\n", err, output)
+	} else {
+		fmt.Printf("[ConnectionManager] ✅ IP forwarding enabled on %s (Star topology active)\n", interfaceName)
+	}
+}
+
+func (cm *ConnectionManager) generateKeys() error {
+	var privateKey [32]byte
+	_, err := rand.Read(privateKey[:])
+	if err != nil {
+		return err
+	}
+	
+	// Clamp private key (standard Curve25519 clamping)
+	privateKey[0] &= 248
+	privateKey[31] &= 127
+	privateKey[31] |= 64
+	
+	var publicKey [32]byte
+	curve25519.ScalarBaseMult(&publicKey, &privateKey)
+	
+	cm.privateKey = base64.StdEncoding.EncodeToString(privateKey[:])
+	cm.publicKey = base64.StdEncoding.EncodeToString(publicKey[:])
+	return nil
+}
+
+// StartManualMode gets Public IP, HOLDS the port open, and returns "IP:Port" string
+func (cm *ConnectionManager) StartManualMode() (string, error) {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	fmt.Println("[Manual] 🚀 Starting Manual Mode - Getting Public IP...")
+	conn, ip, port, err := GetPublicSocket()
+	if err != nil {
+		fmt.Printf("[Manual] ❌ Failed to get public IP: %v\n", err)
+		return "", err
+	}
+
+	fmt.Printf("[Manual] ✅ Got Public IP: %s:%d\n", ip, port)
+	
+	cm.manualConn = conn
+	cm.myIP = ip
+	cm.myPort = port
+	cm.manualStopKA = make(chan struct{})
+	cm.CurrentState = ManualReady
+
+	// Start KeepAlive loop to hold NAT mapping open
+	go func() {
+		ticker := time.NewTicker(3 * time.Second) // More frequent keep-alive
+		defer ticker.Stop()
+		fmt.Printf("[Manual] KeepAlive started on %s:%d\n", ip, port)
+		
+		// Use multiple STUN servers for keep-alive
+		stunServers := []string{
+			"stun.l.google.com:19302",
+			"stun1.l.google.com:19302",
+			"stun.voip.blackberry.com:3478",
+		}
+		currentServer := 0
+		
+		for {
+			select {
+			case <-ticker.C:
+				if cm.manualConn != nil {
+					// Rotate through STUN servers
+					stunAddr, err := net.ResolveUDPAddr("udp", stunServers[currentServer])
+					if err == nil {
+						// Send keep-alive packet
+						cm.manualConn.WriteToUDP([]byte{0x00, 0x01}, stunAddr)
+						fmt.Printf("[KeepAlive] Sent to %s (Port %d still open)\n", stunServers[currentServer], port)
+					}
+					currentServer = (currentServer + 1) % len(stunServers)
+				}
+			case <-cm.manualStopKA:
+				fmt.Println("[Manual] KeepAlive stopped")
+				return
+			}
+		}
+	}()
+
+	return fmt.Sprintf("%s:%d", ip, port), nil
+}
+
+// FinalizeManualConnection sets the peer and hands over the port to WireGuard
+// با سیستم Fallback: اول پورت دستی، بعد Port Scan
+func (cm *ConnectionManager) FinalizeManualConnection(peerIP string, peerPort int) error {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	if cm.manualConn == nil {
+		return fmt.Errorf("manual mode not started")
+	}
+
+	close(cm.manualStopKA)
+
+	localPort := cm.manualConn.LocalAddr().(*net.UDPAddr).Port
+	
+	cm.manualConn.Close()
+	cm.manualConn = nil
+
+	cm.CurrentState = Connecting
+	
+	// 🎯 مرحله 1: امتحان پورت دستی
+	fmt.Printf("[Manual] 🔌 تلاش برای اتصال به %s:%d...\n", peerIP, peerPort)
+	
+	if cm.tryConnectToPeer(peerIP, peerPort, localPort) {
+		fmt.Printf("[Manual] ✅ اتصال موفق به پورت %d\n", peerPort)
+		cm.CurrentState = Connected
+		return nil
+	}
+	
+	// 🎯 مرحله 2: پورت دستی کار نکرد، شروع Port Scan
+	fmt.Printf("[Manual] ⚠️ پورت %d پاسخ نداد، شروع اسکن پورت‌ها...\n", peerPort)
+	
+	scanner := NewPortScanner(peerIP)
+	scanner.ScanAllPorts()
+	
+	openPorts := scanner.GetOpenPorts()
+	if len(openPorts) == 0 {
+		cm.CurrentState = Disconnected
+		return fmt.Errorf("❌ هیچ پورت بازی پیدا نشد")
+	}
+	
+	// 🎯 مرحله 3: امتحان پورت‌های باز
+	fmt.Printf("[Manual] 🔍 %d پورت باز پیدا شد، در حال امتحان...\n", len(openPorts))
+	
+	for _, port := range openPorts {
+		fmt.Printf("[Manual] 🔌 تلاش اتصال به پورت %d...\n", port)
+		
+		if cm.tryConnectToPeer(peerIP, port, localPort) {
+			fmt.Printf("[Manual] ✅ اتصال موفق به پورت %d!\n", port)
+			cm.CurrentState = Connected
+			return nil
+		}
+	}
+	
+	// 🎯 هیچ پورتی کار نکرد
+	cm.CurrentState = Disconnected
+	return fmt.Errorf("❌ اتصال به هیچ پورتی موفق نشد (امتحان شده: %v)", openPorts)
+}
+
+// tryConnectToPeer یک پورت رو امتحان می‌کنه
+func (cm *ConnectionManager) tryConnectToPeer(peerIP string, peerPort int, localPort int) bool {
+	// Configure WireGuard
+	uapi := fmt.Sprintf("listen_port=%d\n", localPort)
+	
+	if err := cm.device.IpcSet(uapi); err != nil {
+		fmt.Printf("[Manual] ❌ خطا در تنظیم پورت: %v\n", err)
+		return false
+	}
+	
+	// Test connection با timeout
+	address := fmt.Sprintf("%s:%d", peerIP, peerPort)
+	conn, err := net.DialTimeout("tcp", address, 3*time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	
+	return true
+}
+
+
+// HostRoom starts hosting a room (Auto Mode)
+func (cm *ConnectionManager) HostRoom(roomCode string) {
+	cm.mu.Lock()
+	cm.CurrentState = Hosting
+	cm.mu.Unlock()
+
+	go func() {
+		// Initialize Signaling - Try multiple brokers for resilience
+		brokers := []string{
+			"tcp://broker.hivemq.com:1883",
+			"tcp://broker.emqx.io:1883",
+			"tcp://test.mosquitto.org:1883",
+		}
+		
+		var connected bool
+		for _, broker := range brokers {
+			cm.signaling = NewSignalingClient(broker, "host-"+roomCode)
+			if err := cm.signaling.Connect(); err != nil {
+				fmt.Printf("[ConnectionManager] Broker %s failed: %v\n", broker, err)
+				continue
+			}
+			connected = true
+			break
+		}
+		
+		if !connected {
+			fmt.Println("[ConnectionManager] All brokers failed")
+			cm.setDisconnected()
+			return
+		}
+		
+		// Get Public IP - Keep socket for KeepAlive
+		socket, ip, port, err := GetPublicSocket()
+		if err != nil {
+			fmt.Printf("[ConnectionManager] STUN failed: %v\n", err)
+			cm.setDisconnected()
+			return
+		}
+		
+		cm.mu.Lock()
+		if cm.autoSocket != nil {
+			cm.autoSocket.Close() // Close previous socket
+		}
+		cm.autoSocket = socket
+		cm.myIP = ip
+		cm.myPort = port
+		cm.mu.Unlock()
+		
+		// Start KeepAlive to hold NAT mapping (Host keeps port open)
+		cm.keepalive = NewKeepAliveManager(5 * time.Second)
+		cm.keepalive.Start()
+		
+		// Also start UDP keep-alive to maintain port
+		go func() {
+			stunServers := []string{
+				"stun.l.google.com:19302",
+				"stun1.l.google.com:19302",
+				"stun.voip.blackberry.com:3478",
+			}
+			currentServer := 0
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			
+			for {
+				select {
+				case <-ticker.C:
+					cm.mu.RLock()
+					conn := cm.autoSocket
+					cm.mu.RUnlock()
+					
+					if conn != nil {
+						stunAddr, err := net.ResolveUDPAddr("udp", stunServers[currentServer])
+						if err == nil {
+							conn.WriteToUDP([]byte{0x00, 0x01}, stunAddr)
+							fmt.Printf("[Host KeepAlive] Port %d maintained\n", port)
+						}
+						currentServer = (currentServer + 1) % len(stunServers)
+					} else {
+						return
+					}
+				}
+			}
+		}()
+
+		// Listen for JOIN requests (Star Topology - No peer-to-peer mesh)
+		err = cm.signaling.HostRoom(roomCode, func(msg string) {
+			parts := strings.Split(msg, "|")
+			
+			// Expected: JOIN|IP|PORT|PUBKEY
+			if len(parts) >= 4 && parts[0] == "JOIN" {
+				peerIP := parts[1]
+				peerPort, _ := strconv.Atoi(parts[2])
+				peerPub := parts[3]
+				
+				fmt.Printf("[ConnectionManager] 🎮 New Peer Joining: %s:%d (Key: %s...)\n", peerIP, peerPort, peerPub[:10])
+				
+				// Check if peer already exists
+				cm.mu.Lock()
+				existingPeer, exists := cm.peers[peerPub]
+				peerCount := len(cm.peers)
+				cm.mu.Unlock()
+				
+				if exists {
+					fmt.Printf("[ConnectionManager] Peer already connected, updating endpoint\n")
+					// Update endpoint if changed
+					if existingPeer.IP != peerIP || existingPeer.Port != peerPort {
+						uapi := fmt.Sprintf("public_key=%s\nendpoint=%s:%d\n", peerPub, peerIP, peerPort)
+						cm.device.IpcSet(uapi)
+						existingPeer.IP = peerIP
+						existingPeer.Port = peerPort
+					}
+				} else {
+					// New peer - assign virtual IP
+					// Host is 10.88.0.1, peers get 10.88.0.2, 10.88.0.3, etc.
+					peerVirtualIP := fmt.Sprintf("10.88.0.%d", peerCount+2)
+					
+					// 1. Add Peer to WireGuard
+					// Each peer gets their own /32 IP
+					uapi := fmt.Sprintf("public_key=%s\nendpoint=%s:%d\nallowed_ips=%s/32\npersistent_keepalive_interval=25\n",
+						peerPub, peerIP, peerPort, peerVirtualIP)
+						
+					if err := cm.device.IpcSet(uapi); err != nil {
+						fmt.Printf("[ConnectionManager] Failed to add peer %s: %v\n", peerIP, err)
+						return
+					}
+					
+					// 2. Store Peer Info
+					cm.mu.Lock()
+					cm.peers[peerPub] = &PeerInfo{
+						IP:        peerIP, 
+						Port:      peerPort, 
+						PublicKey: peerPub,
+						VirtualIP: peerVirtualIP,
+					}
+					cm.mu.Unlock()
+					
+					fmt.Printf("[ConnectionManager] ✅ Peer %d added with virtual IP %s (Total: %d peers)\n", peerCount+1, peerVirtualIP, peerCount+1)
+				}
+
+				// 3. Send HOST Response with OUR Key to this specific peer
+				resp := fmt.Sprintf("HOST|%s|%d|%s", cm.myIP, cm.myPort, cm.publicKey)
+				cm.signaling.PublishToRoom(roomCode, resp)
+				
+				// 4. Update KeepAlive to ping all peers
+				cm.mu.RLock()
+				if len(cm.peers) > 0 {
+					// Ping the most recent peer (simple approach)
+					peerAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", peerIP, peerPort))
+					if cm.keepalive != nil {
+						cm.keepalive.SetPeer(cm.autoSocket, peerAddr)
+					}
+				}
+				cm.mu.RUnlock()
+				
+				cm.setConnected()
+			}
+		})
+
+		if err != nil {
+			fmt.Printf("[ConnectionManager] Host error: %v\n", err)
+			cm.setDisconnected()
+		}
+	}()
+}
+
+// JoinRoom attempts to join a room (Auto Mode)
+func (cm *ConnectionManager) JoinRoom(roomCode string) {
+	cm.mu.Lock()
+	cm.CurrentState = Connecting
+	cm.mu.Unlock()
+
+	go func() {
+		// Try multiple brokers for resilience
+		brokers := []string{
+			"tcp://broker.hivemq.com:1883",
+			"tcp://broker.emqx.io:1883",
+			"tcp://test.mosquitto.org:1883",
+		}
+		
+		var connected bool
+		for _, broker := range brokers {
+			cm.signaling = NewSignalingClient(broker, "joiner-"+roomCode)
+			if err := cm.signaling.Connect(); err != nil {
+				fmt.Printf("[ConnectionManager] Broker %s failed: %v\n", broker, err)
+				continue
+			}
+			connected = true
+			break
+		}
+		
+		if !connected {
+			fmt.Println("[ConnectionManager] All brokers failed")
+			cm.setDisconnected()
+			return
+		}
+		
+		// Get Public IP - Keep socket
+		socket, ip, port, err := GetPublicSocket()
+		if err != nil {
+			fmt.Printf("[ConnectionManager] STUN failed: %v\n", err)
+			cm.setDisconnected()
+			return
+		}
+		
+		cm.mu.Lock()
+		if cm.autoSocket != nil {
+			cm.autoSocket.Close()
+		}
+		cm.autoSocket = socket
+		cm.myIP = ip
+		cm.myPort = port
+		cm.mu.Unlock()
+		
+		// Start KeepAlive
+		cm.keepalive = NewKeepAliveManager(5 * time.Second)
+		cm.keepalive.SetPeer(socket, nil)
+		cm.keepalive.Start()
+		
+		// Also start UDP keep-alive to maintain port
+		go func() {
+			stunServers := []string{
+				"stun.l.google.com:19302",
+				"stun1.l.google.com:19302",
+				"stun.voip.blackberry.com:3478",
+			}
+			currentServer := 0
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			
+			for {
+				select {
+				case <-ticker.C:
+					cm.mu.RLock()
+					conn := cm.autoSocket
+					cm.mu.RUnlock()
+					
+					if conn != nil {
+						stunAddr, err := net.ResolveUDPAddr("udp", stunServers[currentServer])
+						if err == nil {
+							conn.WriteToUDP([]byte{0x00, 0x01}, stunAddr)
+							fmt.Printf("[Peer KeepAlive] Port %d maintained\n", port)
+						}
+						currentServer = (currentServer + 1) % len(stunServers)
+					} else {
+						return
+					}
+				}
+			}
+		}()
+
+		// Listen for HOST response only (Star Topology - Connect to host only)
+		err = cm.signaling.HostRoom(roomCode, func(msg string) {
+			parts := strings.Split(msg, "|")
+			
+			// Expected: HOST|IP|PORT|PUBKEY
+			if len(parts) >= 4 && parts[0] == "HOST" {
+				hostIP := parts[1]
+				hostPort, _ := strconv.Atoi(parts[2])
+				hostPub := parts[3]
+				
+				cm.mu.Lock()
+				// Check if already connected to this host
+				if _, exists := cm.peers[hostPub]; exists {
+					cm.mu.Unlock()
+					return
+				}
+				cm.mu.Unlock()
+				
+				fmt.Printf("[ConnectionManager] 🎮 Host found: %s:%d (Key: %s...)\n", hostIP, hostPort, hostPub[:10])
+				
+				// 1. Configure WireGuard with Host Peer
+				// Host has 10.88.0.1, we get 10.88.0.2 (or next available)
+				// Route ALL 10.88.0.0/24 traffic through the host (Star topology)
+				uapi := fmt.Sprintf("public_key=%s\nendpoint=%s:%d\nallowed_ips=10.88.0.0/24\npersistent_keepalive_interval=25\n",
+					hostPub, hostIP, hostPort)
+				
+				if err := cm.device.IpcSet(uapi); err != nil {
+					fmt.Printf("[ConnectionManager] Failed to add host: %v\n", err)
+					return
+				}
+				
+				// Store host as peer
+				cm.mu.Lock()
+				cm.peers[hostPub] = &PeerInfo{
+					IP:        hostIP,
+					Port:      hostPort,
+					PublicKey: hostPub,
+					VirtualIP: "10.88.0.1",
+				}
+				// Assign ourselves an IP (10.88.0.2, 10.88.0.3, etc.)
+				peerIndex := len(cm.peers) + 1
+				cm.mu.Unlock()
+				
+				// Assign virtual IP for ourselves
+				myVirtualIP := fmt.Sprintf("10.88.0.%d", peerIndex)
+				cm.virtualIP = myVirtualIP
+				err := cm.configureWindowsIP("mozlan0", myVirtualIP)
+				if err != nil {
+					fmt.Printf("[Warning] Failed to configure peer IP: %v\n", err)
+				}
+				
+				// 2. Set peer for keepalive
+				peerAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", hostIP, hostPort))
+				if cm.keepalive != nil {
+					cm.keepalive.SetPeer(cm.autoSocket, peerAddr)
+				}
+				
+				fmt.Printf("[ConnectionManager] ✅ Connected to host! My IP: %s (Star topology - all traffic via host)\n", myVirtualIP)
+				cm.setConnected()
+			}
+		})
+		
+		if err != nil {
+			fmt.Printf("[ConnectionManager] Failed to listen: %v\n", err)
+			cm.setDisconnected()
+			return
+		}
+		
+		// Wait a bit for subscription to be ready
+		time.Sleep(500 * time.Millisecond)
+
+		// THEN: Send JOIN Request with OUR Key
+		req := fmt.Sprintf("JOIN|%s|%d|%s", ip, port, cm.publicKey)
+		err = cm.signaling.PublishToRoom(roomCode, req)
+		if err != nil {
+			fmt.Printf("[ConnectionManager] Failed to send JOIN: %v\n", err)
+			cm.setDisconnected()
+		}
+	}()
+}
+
+func (cm *ConnectionManager) Stop() {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	
+	// Stop KeepAlive first
+	if cm.keepalive != nil {
+		cm.keepalive.Stop()
+		cm.keepalive = nil
+	}
+	
+	// Disconnect signaling
+	if cm.signaling != nil {
+		cm.signaling.Disconnect()
+		cm.signaling = nil
+	}
+	
+	// Close manual mode resources
+	if cm.manualConn != nil {
+		select {
+		case <-cm.manualStopKA:
+			// Already closed
+		default:
+			close(cm.manualStopKA)
+		}
+		cm.manualConn.Close()
+		cm.manualConn = nil
+	}
+	
+	// Close auto mode socket
+	if cm.autoSocket != nil {
+		cm.autoSocket.Close()
+		cm.autoSocket = nil
+	}
+	
+	// Close WireGuard device
+	if cm.device != nil {
+		cm.device.Close()
+		cm.device = nil
+	}
+	
+	cm.CurrentState = Disconnected
+	fmt.Println("[ConnectionManager] 🛑 Stopped")
+}
+
+func (cm *ConnectionManager) GetState() ConnectionState {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return cm.CurrentState
+}
+
+// GetStats returns RX and TX bytes
+func (cm *ConnectionManager) GetStats() (uint64, uint64) {
+	if cm.tunDevice == nil {
+		return 0, 0
+	}
+	return atomic.LoadUint64(&cm.tunDevice.RxBytes), atomic.LoadUint64(&cm.tunDevice.TxBytes)
+}
+
+func (cm *ConnectionManager) setConnected() {
+	cm.mu.Lock()
+	cm.CurrentState = Connected
+	cm.mu.Unlock()
+	if cm.signaling != nil {
+		cm.signaling.Disconnect()
+		cm.signaling = nil
+	}
+}
+
+func (cm *ConnectionManager) setDisconnected() {
+	cm.mu.Lock()
+	cm.CurrentState = Disconnected
+	cm.mu.Unlock()
+}
+
+// GetLatency returns the current latency in milliseconds
+func (cm *ConnectionManager) GetLatency() int64 {
+	if cm.keepalive != nil {
+		return cm.keepalive.GetLatency()
+	}
+	return -1
+}
+
+// GetSelfEndpoint returns "IP:Port" string of the current machine
+func (cm *ConnectionManager) GetSelfEndpoint() string {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	if cm.myIP != "" && cm.myPort != 0 {
+		return fmt.Sprintf("%s:%d", cm.myIP, cm.myPort)
+	}
+	return ""
+}
+
+// GetPeerCount returns the number of connected peers
+func (cm *ConnectionManager) GetPeerCount() int {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return len(cm.peers)
+}
+
+// GetPeers returns a list of all connected peers
+func (cm *ConnectionManager) GetPeers() []PeerInfo {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	
+	peers := make([]PeerInfo, 0, len(cm.peers))
+	for _, peer := range cm.peers {
+		peers = append(peers, *peer)
+	}
+	return peers
+}
+
+// ScanPeerPorts اسکن پورت‌های یک IP (برای استفاده در UI)
+func (cm *ConnectionManager) ScanPeerPorts(peerIP string) []int {
+	fmt.Printf("[ConnectionManager] 🔍 شروع اسکن پورت‌های %s...\n", peerIP)
+	
+	scanner := NewPortScanner(peerIP)
+	scanner.ScanAllPorts()
+	
+	openPorts := scanner.GetOpenPorts()
+	fmt.Printf("[ConnectionManager] ✅ %d پورت باز پیدا شد: %v\n", len(openPorts), openPorts)
+	
+	return openPorts
+}
+
+// QuickScanPeerPorts اسکن سریع پورت‌های پرکاربرد
+func (cm *ConnectionManager) QuickScanPeerPorts(peerIP string) []int {
+	fmt.Printf("[ConnectionManager] ⚡ اسکن سریع %s...\n", peerIP)
+	
+	scanner := NewPortScanner(peerIP)
+	results := scanner.QuickScan()
+	
+	openPorts := make([]int, 0)
+	for _, result := range results {
+		if result.Status == "open" {
+			openPorts = append(openPorts, result.Port)
+		}
+	}
+	
+	fmt.Printf("[ConnectionManager] ✅ %d پورت باز: %v\n", len(openPorts), openPorts)
+	return openPorts
+}
