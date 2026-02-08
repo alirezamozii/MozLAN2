@@ -41,6 +41,18 @@ func StartJoin(roomCode *C.char) {
 	}
 }
 
+//export StartAndroidVPN
+func StartAndroidVPN(fd int) int {
+	if manager != nil {
+		if err := manager.StartAndroidVPN(fd); err != nil {
+			fmt.Printf("StartAndroidVPN failed: %v\n", err)
+			return 0
+		}
+		return 1
+	}
+	return 0
+}
+
 //export StartManualMode
 func StartManualMode() *C.char {
 	if manager != nil {
@@ -113,6 +125,18 @@ func GetSelfEndpoint() *C.char {
 		ep := manager.GetSelfEndpoint()
 		if ep != "" {
 			return C.CString(ep)
+		}
+	}
+	return C.CString("")
+}
+
+//export GetVirtualIP
+// GetVirtualIP returns the current virtual IP
+func GetVirtualIP() *C.char {
+	if manager != nil {
+		ip := manager.GetVirtualIP()
+		if ip != "" {
+			return C.CString(ip)
 		}
 	}
 	return C.CString("")

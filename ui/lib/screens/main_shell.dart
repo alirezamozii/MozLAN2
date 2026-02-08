@@ -54,7 +54,7 @@ class _MainShellState extends State<MainShell> {
       ),
       child: Column(
         children: [
-          const SizedBox(height: 40),
+          const SizedBox(height: 20),
           // Logo in Rail
           Container(
             padding: const EdgeInsets.all(12),
@@ -65,7 +65,7 @@ class _MainShellState extends State<MainShell> {
             ),
             child: const Icon(Icons.shield, color: AppTheme.primaryYellow, size: 24),
           ),
-          const SizedBox(height: 40),
+          const SizedBox(height: 20),
           _railItem(0, Icons.dashboard_rounded, "داشبورد"),
           _railItem(1, Icons.history_rounded, "تاریخچه"),
           _railItem(2, Icons.settings_suggest_rounded, "تنظیمات"),
