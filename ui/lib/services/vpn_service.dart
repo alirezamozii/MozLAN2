@@ -1,12 +1,20 @@
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'logger_service.dart';
 
 // Typedefs
 typedef InitInfoFunc = Void Function();
 typedef InitInfo = void Function();
+
+typedef StartAndroidVPNFunc = Int32 Function(Int32 fd);
+typedef StartAndroidVPN = int Function(int fd);
+
+typedef GetVirtualIPFunc = Pointer<Utf8> Function();
+typedef GetVirtualIP = Pointer<Utf8> Function();
 
 typedef StartHostFunc = Void Function(Pointer<Utf8> code);
 typedef StartHost = void Function(Pointer<Utf8> code);
@@ -82,6 +90,11 @@ class VpnService {
   late QuickScanPorts _quickScanPorts;
   late GetOpenPorts _getOpenPorts;
   
+  late StartAndroidVPN _startAndroidVPN;
+  late GetVirtualIP _getVirtualIP;
+
+  static const MethodChannel _channel = MethodChannel('com.example.mozlan_ui/vpn');
+
   // Core Logging
   GetCoreLogs? _getCoreLogs;
   GetLatestCoreLogs? _getLatestCoreLogs;
@@ -121,6 +134,11 @@ class VpnService {
       _scanPeerPorts = _dylib.lookup<NativeFunction<ScanPeerPortsFunc>>('ScanPeerPorts').asFunction();
       _quickScanPorts = _dylib.lookup<NativeFunction<QuickScanPortsFunc>>('QuickScanPorts').asFunction();
       _getOpenPorts = _dylib.lookup<NativeFunction<GetOpenPortsFunc>>('GetOpenPorts').asFunction();
+
+      if (Platform.isAndroid) {
+        _startAndroidVPN = _dylib.lookup<NativeFunction<StartAndroidVPNFunc>>('StartAndroidVPN').asFunction();
+        _getVirtualIP = _dylib.lookup<NativeFunction<GetVirtualIPFunc>>('GetVirtualIP').asFunction();
+      }
       
       // Core Logging - Optional (may not exist in older builds)
       try {
@@ -143,13 +161,19 @@ class VpnService {
     }
   }
 
-  void hostRoom(String code) {
+  void hostRoom(String code) async {
     if (!_isInitialized) return;
     _logger.log('VPN', 'Starting host mode with code: $code', LogLevel.info);
     final codePtr = code.toNativeUtf8();
     try {
       _startHost(codePtr);
       _logger.log('VPN', 'Host mode started successfully', LogLevel.info);
+
+      if (Platform.isAndroid) {
+          // On Android, we need to manually start VPN
+          // Host IP is always 10.88.0.1
+          await _startAndroidVpn("10.88.0.1");
+      }
     } catch (e) {
       _logger.log('VPN', 'Failed to start host: $e', LogLevel.error);
     } finally {
@@ -164,11 +188,54 @@ class VpnService {
     try {
       _startJoin(codePtr);
       _logger.log('VPN', 'Join request sent successfully', LogLevel.info);
+
+      if (Platform.isAndroid) {
+          _waitForConnectionAndStartVpn();
+      }
     } catch (e) {
       _logger.log('VPN', 'Failed to join room: $e', LogLevel.error);
     } finally {
       calloc.free(codePtr);
     }
+  }
+
+  Future<void> _startAndroidVpn(String ip) async {
+      try {
+          final int fd = await _channel.invokeMethod('startVPN', {'ip': ip});
+          _logger.log('VPN', 'Got FD from Android: $fd', LogLevel.info);
+          _startAndroidVPN(fd);
+      } catch (e) {
+          _logger.log('VPN', 'Failed to start Android VPN: $e', LogLevel.error);
+      }
+  }
+
+  void _waitForConnectionAndStartVpn() {
+      // 2 = Connected, 4 = Hosting, 6 = NeedsVPN
+      Timer.periodic(const Duration(milliseconds: 500), (timer) {
+          int state = getState();
+          if (state == 2 || state == 6) { // Connected or NeedsVPN
+              timer.cancel();
+              String ip = getVirtualIP();
+              if (ip.isNotEmpty) {
+                  _startAndroidVpn(ip);
+              } else {
+                   _logger.log('VPN', 'State $state but no virtual IP?', LogLevel.warning);
+              }
+          } else if (state == 0) { // Disconnected
+              timer.cancel();
+          }
+      });
+  }
+
+  String getVirtualIP() {
+    if (!_isInitialized) return "";
+    Pointer<Utf8> resultPtr = _getVirtualIP();
+    if (resultPtr == nullptr) return "";
+    String result = resultPtr.toDartString();
+    if (result.isNotEmpty) {
+       _freeCString(resultPtr);
+    }
+    return result;
   }
 
   String startManualMode() {

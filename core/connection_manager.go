@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +30,7 @@ const (
 	Reconnecting ConnectionState = 3
 	Hosting      ConnectionState = 4
 	ManualReady  ConnectionState = 5 // User has own IP, waiting for input
+	NeedsVPN     ConnectionState = 6 // Android: Waiting for VPN Service
 )
 
 type ConnectionManager struct {
@@ -78,6 +81,20 @@ func NewConnectionManager() *ConnectionManager {
 
 // Initialize creates the TUN device (the "Engine")
 func (cm *ConnectionManager) Initialize() error {
+	// Generate Keys first
+	if err := cm.generateKeys(); err != nil {
+		return fmt.Errorf("failed to generate keys: %w", err)
+	}
+	LogInfoMsg("Core", fmt.Sprintf("Public Key: %s", cm.publicKey), fmt.Sprintf("کلید عمومی: %s", cm.publicKey[:20]+"..."))
+
+	if runtime.GOOS == "android" {
+		LogInfoMsg("Core", "Running on Android. Waiting for VPN Service...", "در حال اجرا روی اندروید. منتظر سرویس VPN...")
+		// On Android, we don't create the TUN device here. It's done via StartAndroidVPN
+		// which receives the file descriptor from the Android VPN Service.
+		cm.peers = make(map[string]*PeerInfo)
+		return nil
+	}
+
 	interfaceName := "mozlan0"
 	LogInfoMsg("Core", fmt.Sprintf("Creating TUN device %s...", interfaceName), fmt.Sprintf("در حال ایجاد دستگاه TUN %s...", interfaceName))
 	tunDev, err := tun.CreateTUN(interfaceName, device.DefaultMTU)
@@ -97,12 +114,6 @@ func (cm *ConnectionManager) Initialize() error {
 		tunDev.Close()
 		return fmt.Errorf("failed to bring up device: %w", err)
 	}
-	
-	// Generate Keys
-	if err := cm.generateKeys(); err != nil {
-		return fmt.Errorf("failed to generate keys: %w", err)
-	}
-	LogInfoMsg("Core", fmt.Sprintf("Public Key: %s", cm.publicKey), fmt.Sprintf("کلید عمومی: %s", cm.publicKey[:20]+"..."))
 	
 	// Configure Local Interface (Private Key + IP)
 	// Assign virtual IP for the tunnel (10.88.0.1 for host, 10.88.0.2 for peer)
@@ -131,7 +142,41 @@ func (cm *ConnectionManager) Initialize() error {
 	return nil
 }
 
+// StartAndroidVPN takes a file descriptor from Android VpnService and initializes the tunnel
+func (cm *ConnectionManager) StartAndroidVPN(fd int) error {
+	LogInfoMsg("Core", fmt.Sprintf("Initializing Android VPN with FD: %d", fd), fmt.Sprintf("راه‌اندازی VPN اندروید با FD: %d", fd))
+
+	file := os.NewFile(uintptr(fd), "tun")
+	tunDev, err := tun.CreateTUNFromFile(file, device.DefaultMTU)
+	if err != nil {
+		LogErrorMsg("Core", fmt.Sprintf("Failed to create TUN from file: %v", err), fmt.Sprintf("خطا در ایجاد TUN از فایل: %v", err))
+		return fmt.Errorf("failed to create TUN from file: %w", err)
+	}
+
+	cm.logger = device.NewLogger(device.LogLevelVerbose, "(android-tun) ")
+	cm.tunDevice = NewMonitoredTUN(tunDev)
+	cm.device = device.NewDevice(cm.tunDevice, conn.NewDefaultBind(), cm.logger)
+
+	if err := cm.device.Up(); err != nil {
+		tunDev.Close()
+		return fmt.Errorf("failed to bring up device: %w", err)
+	}
+
+	// Configure keys (keys are already generated in Initialize)
+	uapi := fmt.Sprintf("private_key=%s\n", cm.privateKey)
+	if err := cm.device.IpcSet(uapi); err != nil {
+		return fmt.Errorf("failed to set private key: %w", err)
+	}
+
+	cm.StartReconnectionMonitor()
+	LogInfoMsg("Core", "Android VPN initialized successfully", "VPN اندروید با موفقیت راه‌اندازی شد")
+	return nil
+}
+
 func (cm *ConnectionManager) configureWindowsIP(interfaceName, ip string) error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
 	// Use netsh to configure IP on Windows
 	// netsh interface ip set address "mozlan0" static 10.88.0.1 255.255.255.0
 	cmd := exec.Command("netsh", "interface", "ip", "set", "address", 
@@ -151,6 +196,9 @@ func (cm *ConnectionManager) configureWindowsIP(interfaceName, ip string) error 
 }
 
 func (cm *ConnectionManager) enableIPForwarding(interfaceName string) {
+	if runtime.GOOS != "windows" {
+		return
+	}
 	// Enable IP forwarding on Windows for Star topology
 	// This allows the host to forward packets between peers
 	cmd := exec.Command("netsh", "interface", "ipv4", "set", "interface", 
@@ -568,6 +616,28 @@ func (cm *ConnectionManager) HostRoom(roomCode string) {
 				
 				fmt.Printf("[ConnectionManager] 🎮 New Peer Joining: %s:%d (Key: %s...)\n", peerIP, peerPort, peerPub[:10])
 				
+				// Wait for VPN on Android
+				if cm.device == nil && runtime.GOOS == "android" {
+					fmt.Println("[ConnectionManager] Waiting for VPN device...")
+					cm.mu.Lock()
+					cm.CurrentState = NeedsVPN
+					cm.mu.Unlock()
+
+					for i := 0; i < 60; i++ { // Wait up to 30s
+						cm.mu.RLock()
+						dev := cm.device
+						cm.mu.RUnlock()
+						if dev != nil {
+							break
+						}
+						time.Sleep(500 * time.Millisecond)
+					}
+					if cm.device == nil {
+						fmt.Println("[ConnectionManager] Timeout waiting for VPN device")
+						return
+					}
+				}
+
 				// Check if peer already exists
 				cm.mu.Lock()
 				existingPeer, exists := cm.peers[peerPub]
@@ -1001,6 +1071,13 @@ func (cm *ConnectionManager) GetSelfEndpoint() string {
 	return ""
 }
 
+// GetVirtualIP returns the current virtual IP
+func (cm *ConnectionManager) GetVirtualIP() string {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return cm.virtualIP
+}
+
 // GetPeerCount returns the number of connected peers
 func (cm *ConnectionManager) GetPeerCount() int {
 	cm.mu.RLock()
@@ -1053,6 +1130,32 @@ func (cm *ConnectionManager) QuickScanPeerPorts(peerIP string) []int {
 
 // tryConnectToHost تلاش برای اتصال به هاست با یک پورت خاص (UDP-based)
 func (cm *ConnectionManager) tryConnectToHost(hostIP string, hostPort int, hostPub string) bool {
+	// Wait for VPN on Android
+	if cm.device == nil && runtime.GOOS == "android" {
+		fmt.Println("[ConnectionManager] Waiting for VPN device...")
+
+		cm.mu.Lock()
+		if cm.virtualIP == "" {
+			cm.virtualIP = "10.88.0.2"
+		}
+		cm.CurrentState = NeedsVPN
+		cm.mu.Unlock()
+
+		for i := 0; i < 60; i++ { // Wait up to 30s
+			cm.mu.RLock()
+			dev := cm.device
+			cm.mu.RUnlock()
+			if dev != nil {
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if cm.device == nil {
+			fmt.Println("[ConnectionManager] Timeout waiting for VPN device")
+			return false
+		}
+	}
+
 	// 1. Configure WireGuard with Host Peer
 	// Host has 10.88.0.1, we get 10.88.0.2 (or next available)
 	// Route ALL 10.88.0.0/24 traffic through the host (Star topology)

@@ -40,7 +40,8 @@ Thumbs.db
 desktop.ini
 
 # Android
-*.apk
+# *.apk
+!releases/*.apk
 *.aab
 *.jks
 ui/android/app/libs/
