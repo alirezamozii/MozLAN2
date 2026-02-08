@@ -19,19 +19,19 @@ func GetPublicSocket() (*net.UDPConn, string, int, error) {
 	}
 
 	for _, server := range stunServers {
-		fmt.Printf("[STUN] Trying %s...\n", server)
+		LogInfoMsg("STUN", fmt.Sprintf("Trying %s...", server), fmt.Sprintf("تلاش برای اتصال به %s...", server))
 		
 		// Resolve server address
 		serverAddr, err := net.ResolveUDPAddr("udp4", server)
 		if err != nil {
-			fmt.Printf(" [STUN] Resolve fail: %v\n", err)
+			LogWarningMsg("STUN", fmt.Sprintf("Resolve fail: %v", err), fmt.Sprintf("خطا در resolve: %v", err))
 			continue
 		}
 		
 		// Create a new UDP connection for each attempt
 		conn, err := net.DialUDP("udp4", nil, serverAddr)
 		if err != nil {
-			fmt.Printf(" [STUN] Dial fail: %v\n", err)
+			LogWarningMsg("STUN", fmt.Sprintf("Dial fail: %v", err), fmt.Sprintf("خطا در اتصال: %v", err))
 			continue
 		}
 		
@@ -41,7 +41,7 @@ func GetPublicSocket() (*net.UDPConn, string, int, error) {
 		// Create STUN client
 		c, err := stun.NewClient(conn)
 		if err != nil {
-			fmt.Printf(" [STUN] Client create fail: %v\n", err)
+			LogWarningMsg("STUN", fmt.Sprintf("Client create fail: %v", err), fmt.Sprintf("خطا در ایجاد کلاینت: %v", err))
 			conn.Close()
 			continue
 		}
@@ -66,53 +66,61 @@ func GetPublicSocket() (*net.UDPConn, string, int, error) {
 		c.Close() // Close client wrapper
 
 		if err == nil && publicIP != "" {
-			fmt.Printf("[STUN] 🔍 Received IP: %s (validating...)\n", publicIP)
+			LogInfoMsg("STUN", fmt.Sprintf("🔍 Received IP: %s (validating...)", publicIP), fmt.Sprintf("IP دریافت شد: %s (در حال اعتبارسنجی...)", publicIP))
 			
 			// Validate that we got a real public IP, not APIPA (169.254.x.x)
 			if isAPIPAAddress(publicIP) {
-				fmt.Printf("[STUN] ❌ REJECTED: APIPA address %s, trying next server...\n", publicIP)
+				LogWarningMsg("STUN", fmt.Sprintf("❌ REJECTED: APIPA address %s, trying next server...", publicIP), fmt.Sprintf("❌ رد شد: آدرس APIPA %s", publicIP))
 				conn.Close()
 				continue
 			}
 			
 			// Validate that it's not a private IP
 			if isPrivateIP(publicIP) {
-				fmt.Printf("[STUN] ❌ REJECTED: Private IP %s, trying next server...\n", publicIP)
+				LogWarningMsg("STUN", fmt.Sprintf("❌ REJECTED: Private IP %s, trying next server...", publicIP), fmt.Sprintf("❌ رد شد: IP خصوصی %s", publicIP))
 				conn.Close()
 				continue
 			}
 			
-			fmt.Printf("[STUN] ✅ ACCEPTED: Public Address: %s:%d\n", publicIP, publicPort)
+			LogInfoMsg("STUN", fmt.Sprintf("✅ ACCEPTED: Public Address: %s:%d", publicIP, publicPort), fmt.Sprintf("✅ تأیید شد: آدرس عمومی: %s:%d", publicIP, publicPort))
 			
-			// Now create a listening socket on the same local port
+			// 🔥 GOLDEN SOCKET RULE: Convert DialUDP to ListenUDP on SAME port
+			// This ensures we use the SAME port for both sending and receiving
 			localPort := conn.LocalAddr().(*net.UDPAddr).Port
-			fmt.Printf("[STUN] 📌 Local port used: %d\n", localPort)
+			LogInfoMsg("STUN", fmt.Sprintf("📌 Converting to listen socket on port %d...", localPort), fmt.Sprintf("📌 تبدیل به سوکت شنود روی پورت %d...", localPort))
+			
+			// Close the dial connection first
 			conn.Close()
 			
+			// Create listening socket on the SAME port
 			listenConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: localPort})
 			if err != nil {
-				fmt.Printf("[STUN] ⚠️ Cannot reuse port %d, creating new socket...\n", localPort)
+				LogWarningMsg("STUN", fmt.Sprintf("⚠️ Cannot reuse port %d: %v", localPort, err), fmt.Sprintf("⚠️ امکان استفاده مجدد از پورت %d نیست", localPort))
+				LogInfoMsg("STUN", "🔄 Creating new socket (NAT mapping may break)...", "🔄 ایجاد سوکت جدید...")
 				// If we can't reuse the port, create a new one
 				listenConn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 				if err != nil {
+					LogErrorMsg("STUN", fmt.Sprintf("Failed to create listen socket: %v", err), fmt.Sprintf("خطا در ایجاد سوکت شنود: %v", err))
 					return nil, "", 0, fmt.Errorf("failed to create listen socket: %w", err)
 				}
 				// Update publicPort to the new port
 				publicPort = listenConn.LocalAddr().(*net.UDPAddr).Port
-				fmt.Printf("[STUN] 🔄 New port assigned: %d\n", publicPort)
+				LogWarningMsg("STUN", fmt.Sprintf("🔄 New port assigned: %d (WARNING: May not match NAT mapping!)", publicPort), fmt.Sprintf("🔄 پورت جدید: %d (ممکن است با NAT سازگار نباشد)", publicPort))
+			} else {
+				LogInfoMsg("STUN", fmt.Sprintf("✅ Socket reused on port %d (NAT mapping preserved)", localPort), fmt.Sprintf("✅ سوکت روی پورت %d استفاده مجدد شد", localPort))
 			}
 			
-			fmt.Printf("[STUN] ✅ FINAL RESULT: Returning IP=%s, Port=%d\n", publicIP, publicPort)
+			LogInfoMsg("STUN", fmt.Sprintf("✅ FINAL RESULT: IP=%s, Port=%d", publicIP, publicPort), fmt.Sprintf("✅ نتیجه نهایی: IP=%s, Port=%d", publicIP, publicPort))
 			return listenConn, publicIP, publicPort, nil
 		} else {
-			fmt.Printf(" [STUN] Request fail: %v\n", err)
+			LogWarningMsg("STUN", fmt.Sprintf("Request fail: %v", err), fmt.Sprintf("خطا در درخواست: %v", err))
 			conn.Close()
 		}
 	}
 
 	// NO FALLBACK - We MUST have public IP for P2P to work
-	fmt.Println("[STUN] ❌ All STUN servers failed. Cannot get public IP.")
-	fmt.Println("[STUN] Please check your internet connection and firewall settings.")
+	LogErrorMsg("STUN", "❌ All STUN servers failed. Cannot get public IP.", "❌ همه سرورهای STUN ناموفق بودند. امکان دریافت IP عمومی نیست.")
+	LogErrorMsg("STUN", "Please check your internet connection and firewall settings.", "لطفاً اتصال اینترنت و تنظیمات فایروال را بررسی کنید.")
 	return nil, "", 0, fmt.Errorf("failed to get public IP from STUN servers")
 }
 

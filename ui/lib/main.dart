@@ -3,9 +3,14 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:window_manager/window_manager.dart';
 import 'core/theme.dart';
 import 'screens/main_shell.dart';
+import 'services/logger_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  
+  // Initialize Logger
+  await LoggerService().initialize();
+  
   await windowManager.ensureInitialized();
 
   WindowOptions windowOptions = const WindowOptions(

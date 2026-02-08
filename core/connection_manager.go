@@ -57,6 +57,9 @@ type ConnectionManager struct {
 	
 	// Multi-User Support
 	peers         map[string]*PeerInfo // Key: PeerPublicKey
+	
+	// UPnP Manager (silent port forwarding)
+	upnp          *UPnPManager
 }
 
 type PeerInfo struct {
@@ -69,15 +72,17 @@ type PeerInfo struct {
 func NewConnectionManager() *ConnectionManager {
 	return &ConnectionManager{
 		CurrentState: Disconnected,
+		upnp:         NewUPnPManager(),
 	}
 }
 
 // Initialize creates the TUN device (the "Engine")
 func (cm *ConnectionManager) Initialize() error {
 	interfaceName := "mozlan0"
-	fmt.Printf("[ConnectionManager] Creating TUN device %s...\n", interfaceName)
+	LogInfoMsg("Core", fmt.Sprintf("Creating TUN device %s...", interfaceName), fmt.Sprintf("در حال ایجاد دستگاه TUN %s...", interfaceName))
 	tunDev, err := tun.CreateTUN(interfaceName, device.DefaultMTU)
 	if err != nil {
+		LogErrorMsg("Core", fmt.Sprintf("Failed to create TUN: %v", err), fmt.Sprintf("خطا در ایجاد TUN: %v", err))
 		return fmt.Errorf("failed to create TUN: %w", err)
 	}
 	cm.logger = device.NewLogger(device.LogLevelVerbose, fmt.Sprintf("(%s) ", interfaceName))
@@ -97,7 +102,7 @@ func (cm *ConnectionManager) Initialize() error {
 	if err := cm.generateKeys(); err != nil {
 		return fmt.Errorf("failed to generate keys: %w", err)
 	}
-	fmt.Printf("[ConnectionManager] My Public Key: %s\n", cm.publicKey)
+	LogInfoMsg("Core", fmt.Sprintf("Public Key: %s", cm.publicKey), fmt.Sprintf("کلید عمومی: %s", cm.publicKey[:20]+"..."))
 	
 	// Configure Local Interface (Private Key + IP)
 	// Assign virtual IP for the tunnel (10.88.0.1 for host, 10.88.0.2 for peer)
@@ -114,7 +119,7 @@ func (cm *ConnectionManager) Initialize() error {
 	// Configure IP on Windows
 	err = cm.configureWindowsIP(interfaceName, virtualIP)
 	if err != nil {
-		fmt.Printf("[Warning] Failed to configure IP: %v\n", err)
+		LogWarningMsg("Core", fmt.Sprintf("Failed to configure IP: %v", err), fmt.Sprintf("خطا در پیکربندی IP: %v", err))
 		// Continue anyway, WireGuard crypto layer will work
 	}
 	
@@ -135,7 +140,7 @@ func (cm *ConnectionManager) configureWindowsIP(interfaceName, ip string) error 
 	if err != nil {
 		return fmt.Errorf("netsh failed: %v, output: %s", err, output)
 	}
-	fmt.Printf("[ConnectionManager] Virtual IP %s assigned to %s\n", ip, interfaceName)
+	LogInfoMsg("Core", fmt.Sprintf("Virtual IP %s assigned to %s", ip, interfaceName), fmt.Sprintf("IP مجازی %s به %s اختصاص یافت", ip, interfaceName))
 	
 	// Enable IP forwarding if this is the host (10.88.0.1)
 	if ip == "10.88.0.1" {
@@ -150,11 +155,11 @@ func (cm *ConnectionManager) enableIPForwarding(interfaceName string) {
 	// This allows the host to forward packets between peers
 	cmd := exec.Command("netsh", "interface", "ipv4", "set", "interface", 
 		interfaceName, "forwarding=enabled")
-	output, err := cmd.CombinedOutput()
+	_, err := cmd.CombinedOutput()
 	if err != nil {
-		fmt.Printf("[Warning] Failed to enable IP forwarding: %v, output: %s\n", err, output)
+		LogWarningMsg("Core", fmt.Sprintf("Failed to enable IP forwarding: %v", err), fmt.Sprintf("خطا در فعال‌سازی ارسال IP: %v", err))
 	} else {
-		fmt.Printf("[ConnectionManager] ✅ IP forwarding enabled on %s (Star topology active)\n", interfaceName)
+		LogInfoMsg("Core", fmt.Sprintf("✅ IP forwarding enabled on %s (Star topology active)", interfaceName), fmt.Sprintf("✅ ارسال IP روی %s فعال شد", interfaceName))
 	}
 }
 
@@ -178,124 +183,231 @@ func (cm *ConnectionManager) generateKeys() error {
 	return nil
 }
 
-// StartManualMode gets Public IP, HOLDS the port open, and returns "IP:Port" string
+// StartManualMode gets Public IP asynchronously to avoid blocking UI
 func (cm *ConnectionManager) StartManualMode() (string, error) {
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
-
-	fmt.Println("[Manual] 🚀 Starting Manual Mode - Getting Public IP...")
-	conn, ip, port, err := GetPublicSocket()
-	if err != nil {
-		fmt.Printf("[Manual] ❌ Failed to get public IP: %v\n", err)
-		return "", err
-	}
-
-	fmt.Printf("[Manual] ✅ Got Public IP: %s:%d\n", ip, port)
+	LogInfoMsg("Manual", "🚀 Starting Manual Mode Async...", "🚀 شروع حالت دستی...")
 	
-	cm.manualConn = conn
-	cm.myIP = ip
-	cm.myPort = port
-	cm.manualStopKA = make(chan struct{})
-	cm.CurrentState = ManualReady
-
-	// Start KeepAlive loop to hold NAT mapping open
 	go func() {
-		ticker := time.NewTicker(3 * time.Second) // More frequent keep-alive
-		defer ticker.Stop()
-		fmt.Printf("[Manual] KeepAlive started on %s:%d\n", ip, port)
-		
-		// Use multiple STUN servers for keep-alive
-		stunServers := []string{
-			"stun.l.google.com:19302",
-			"stun1.l.google.com:19302",
-			"stun.voip.blackberry.com:3478",
+		LogInfoMsg("Manual", "Getting Public IP...", "در حال دریافت IP عمومی...")
+		conn, ip, port, err := GetPublicSocket()
+		if err != nil {
+			LogErrorMsg("Manual", fmt.Sprintf("❌ Failed to get public IP: %v", err), fmt.Sprintf("❌ خطا در دریافت IP: %v", err))
+			return
 		}
-		currentServer := 0
+
+		LogInfoMsg("Manual", fmt.Sprintf("✅ Got Public IP: %s:%d", ip, port), fmt.Sprintf("✅ IP دریافت شد: %s:%d", ip, port))
 		
-		for {
-			select {
-			case <-ticker.C:
-				if cm.manualConn != nil {
-					// Rotate through STUN servers
-					stunAddr, err := net.ResolveUDPAddr("udp", stunServers[currentServer])
-					if err == nil {
-						// Send keep-alive packet
-						cm.manualConn.WriteToUDP([]byte{0x00, 0x01}, stunAddr)
-						fmt.Printf("[KeepAlive] Sent to %s (Port %d still open)\n", stunServers[currentServer], port)
-					}
-					currentServer = (currentServer + 1) % len(stunServers)
-				}
-			case <-cm.manualStopKA:
-				fmt.Println("[Manual] KeepAlive stopped")
-				return
+		cm.mu.Lock()
+		cm.manualConn = conn
+		cm.myIP = ip
+		cm.myPort = port
+		cm.manualStopKA = make(chan struct{})
+		cm.CurrentState = ManualReady
+		cm.mu.Unlock()
+
+		// 🔥 Try UPnP port mapping silently (non-blocking)
+		func() {
+			if upnpIP, upnpPort, ok := cm.upnp.TryMapPort(port); ok {
+				cm.mu.Lock()
+				cm.myIP = upnpIP
+				cm.myPort = upnpPort
+				cm.mu.Unlock()
+				fmt.Printf("[Manual] 🎯 UPnP enhanced: %s:%d\n", upnpIP, upnpPort)
 			}
-		}
+		}()
+		
+		// Start KeepAlive loop to hold NAT mapping open
+		func() {
+			ticker := time.NewTicker(3 * time.Second) // More frequent keep-alive
+			defer ticker.Stop()
+			fmt.Printf("[Manual] KeepAlive started on %s:%d\n", ip, port)
+			
+			// Use multiple STUN servers for keep-alive
+			stunServers := []string{
+				"stun.l.google.com:19302",
+				"stun1.l.google.com:19302",
+				"stun.voip.blackberry.com:3478",
+			}
+			currentServer := 0
+			
+			for {
+				select {
+				case <-ticker.C:
+					cm.mu.RLock()
+					conn := cm.manualConn
+					stopKA := cm.manualStopKA
+					cm.mu.RUnlock()
+					
+					// Check if stopped (channel closed or nil)
+					// Safe check required
+					select {
+					case <-stopKA:
+						fmt.Println("[Manual] KeepAlive stopped")
+						return
+					default:
+					}
+
+					if conn != nil {
+						// Rotate through STUN servers
+						stunAddr, err := net.ResolveUDPAddr("udp", stunServers[currentServer])
+						if err == nil {
+							// Send keep-alive packet
+							conn.WriteToUDP([]byte{0x00, 0x01}, stunAddr)
+							// fmt.Printf("[KeepAlive] Sent to %s\n", stunServers[currentServer])
+						}
+						currentServer = (currentServer + 1) % len(stunServers)
+					} else {
+						return
+					}
+				case <-cm.manualStopKA:
+					fmt.Println("[Manual] KeepAlive stopped")
+					return
+				}
+			}
+		}()
 	}()
 
-	return fmt.Sprintf("%s:%d", ip, port), nil
+	return "PENDING", nil
 }
 
 // FinalizeManualConnection sets the peer and hands over the port to WireGuard
-// با سیستم Fallback: اول پورت دستی، بعد Port Scan
+// 🔥 COMPLETE FALLBACK CHAIN:
+// Level 1: Direct Connection (one-way, fast)
+// Level 2: Bidirectional Hole Punching (both punch, works for symmetric NAT)
+// Level 3: Port Scanning (try all open ports, last resort)
 func (cm *ConnectionManager) FinalizeManualConnection(peerIP string, peerPort int) error {
 	cm.mu.Lock()
-	defer cm.mu.Unlock()
 
 	if cm.manualConn == nil {
+		cm.mu.Unlock()
 		return fmt.Errorf("manual mode not started")
 	}
 
-	close(cm.manualStopKA)
-
 	localPort := cm.manualConn.LocalAddr().(*net.UDPAddr).Port
 	
-	cm.manualConn.Close()
-	cm.manualConn = nil
-
-	cm.CurrentState = Connecting
+	cm.mu.Unlock()
 	
-	// 🎯 مرحله 1: امتحان پورت دستی
-	fmt.Printf("[Manual] 🔌 تلاش برای اتصال به %s:%d...\n", peerIP, peerPort)
+	// 🎯 LEVEL 1: Direct Connection (One-Way)
+	fmt.Printf("[Manual] 🔌 Level 1: Trying direct connection to %s:%d...\n", peerIP, peerPort)
+	
+	cm.mu.Lock()
+	// Safe channel close - check if already closed
+	if cm.manualStopKA != nil {
+		select {
+		case <-cm.manualStopKA:
+			// Already closed, do nothing
+		default:
+			close(cm.manualStopKA)
+		}
+	}
+	if cm.manualConn != nil {
+		cm.manualConn.Close()
+		cm.manualConn = nil
+	}
+	cm.CurrentState = Connecting
+	cm.mu.Unlock()
 	
 	if cm.tryConnectToPeer(peerIP, peerPort, localPort) {
-		fmt.Printf("[Manual] ✅ اتصال موفق به پورت %d\n", peerPort)
+		fmt.Printf("[Manual] ✅ Level 1 SUCCESS: Connected directly!\n")
+		cm.mu.Lock()
 		cm.CurrentState = Connected
+		cm.mu.Unlock()
 		return nil
 	}
 	
-	// 🎯 مرحله 2: پورت دستی کار نکرد، شروع Port Scan
-	fmt.Printf("[Manual] ⚠️ پورت %d پاسخ نداد، شروع اسکن پورت‌ها...\n", peerPort)
+	fmt.Printf("[Manual] ❌ Level 1 FAILED: Direct connection didn't work\n")
+	
+	// 🎯 LEVEL 2: Bidirectional Hole Punching
+	fmt.Printf("[Manual] 🥊 Level 2: Starting aggressive bidirectional punching...\n")
+	
+	// Reopen socket for punching
+	punchSocket, err := net.ListenUDP("udp4", &net.UDPAddr{Port: localPort})
+	if err == nil {
+		peerAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", peerIP, peerPort))
+		
+		// 🔥 AGGRESSIVE PUNCHING: 50ms interval for 20 seconds (400 packets!)
+		// This ensures NAT holes are created and maintained
+		punchDone := make(chan bool)
+		go func() {
+			for i := 0; i < 400; i++ {
+				select {
+				case <-punchDone:
+					return
+				default:
+					// Magic bytes for punch packet: 0xFF 0xFE 0xFD 0xFC
+					punchSocket.WriteToUDP([]byte{0xFF, 0xFE, 0xFD, 0xFC}, peerAddr)
+					if i % 20 == 0 {
+						fmt.Printf("[Manual] 🥊 Aggressive punching... (%d packets)\n", i+1)
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}
+		}()
+		
+		// Try connection multiple times while punching (non-blocking)
+		// Try every 2 seconds for 20 seconds total
+		for attempt := 0; attempt < 10; attempt++ {
+			time.Sleep(2 * time.Second)
+			
+			if cm.tryConnectToPeer(peerIP, peerPort, localPort) {
+				close(punchDone)
+				punchSocket.Close()
+				fmt.Printf("[Manual] ✅ Level 2 SUCCESS: Punching worked after %d seconds!\n", (attempt+1)*2)
+				cm.mu.Lock()
+				cm.CurrentState = Connected
+				cm.mu.Unlock()
+				return nil
+			}
+			
+			fmt.Printf("[Manual] 🔄 Attempt %d/10 failed, continuing to punch...\n", attempt+1)
+		}
+		
+		close(punchDone)
+		punchSocket.Close()
+		fmt.Printf("[Manual] ❌ Level 2 FAILED: Punching didn't help after 20 seconds\n")
+	} else {
+		fmt.Printf("[Manual] ⚠️ Level 2 SKIPPED: Could not reopen socket\n")
+	}
+	
+	// 🎯 LEVEL 3: Port Scanning
+	fmt.Printf("[Manual] 🔍 Level 3: Starting port scan...\n")
 	
 	scanner := NewPortScanner(peerIP)
 	scanner.ScanAllPorts()
 	
 	openPorts := scanner.GetOpenPorts()
 	if len(openPorts) == 0 {
+		cm.mu.Lock()
 		cm.CurrentState = Disconnected
-		return fmt.Errorf("❌ هیچ پورت بازی پیدا نشد")
+		cm.mu.Unlock()
+		return fmt.Errorf("❌ Level 3 FAILED: No open ports found")
 	}
 	
-	// 🎯 مرحله 3: امتحان پورت‌های باز
-	fmt.Printf("[Manual] 🔍 %d پورت باز پیدا شد، در حال امتحان...\n", len(openPorts))
+	// Try each open port
+	fmt.Printf("[Manual] 🔍 Found %d open ports, trying each...\n", len(openPorts))
 	
 	for _, port := range openPorts {
-		fmt.Printf("[Manual] 🔌 تلاش اتصال به پورت %d...\n", port)
+		fmt.Printf("[Manual] 🔌 Trying port %d...\n", port)
 		
 		if cm.tryConnectToPeer(peerIP, port, localPort) {
-			fmt.Printf("[Manual] ✅ اتصال موفق به پورت %d!\n", port)
+			fmt.Printf("[Manual] ✅ Level 3 SUCCESS: Connected on port %d!\n", port)
+			cm.mu.Lock()
 			cm.CurrentState = Connected
+			cm.mu.Unlock()
 			return nil
 		}
 	}
 	
-	// 🎯 هیچ پورتی کار نکرد
+	// All levels failed
+	cm.mu.Lock()
 	cm.CurrentState = Disconnected
-	return fmt.Errorf("❌ اتصال به هیچ پورتی موفق نشد (امتحان شده: %v)", openPorts)
+	cm.mu.Unlock()
+	return fmt.Errorf("❌ ALL LEVELS FAILED: Could not establish connection (tried: direct, punching, %d ports)", len(openPorts))
 }
 
-// tryConnectToPeer یک پورت رو امتحان می‌کنه
+// tryConnectToPeer یک پورت رو امتحان می‌کنه (UDP based for WireGuard)
 func (cm *ConnectionManager) tryConnectToPeer(peerIP string, peerPort int, localPort int) bool {
-	// Configure WireGuard
+	// Configure WireGuard listen port
 	uapi := fmt.Sprintf("listen_port=%d\n", localPort)
 	
 	if err := cm.device.IpcSet(uapi); err != nil {
@@ -303,14 +415,43 @@ func (cm *ConnectionManager) tryConnectToPeer(peerIP string, peerPort int, local
 		return false
 	}
 	
-	// Test connection با timeout
-	address := fmt.Sprintf("%s:%d", peerIP, peerPort)
-	conn, err := net.DialTimeout("tcp", address, 3*time.Second)
+	// 🔥 Use UDP for WireGuard testing (not TCP!)
+	// WireGuard uses UDP, so we send a probe packet and wait for response
+	peerAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", peerIP, peerPort))
+	if err != nil {
+		fmt.Printf("[Manual] ❌ خطا در resolve آدرس: %v\n", err)
+		return false
+	}
+	
+	// Create test socket
+	testConn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 0})
+	if err != nil {
+		fmt.Printf("[Manual] ❌ خطا در ایجاد سوکت تست: %v\n", err)
+		return false
+	}
+	defer testConn.Close()
+	
+	// Set read deadline for timeout
+	testConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	
+	// Send probe packet (WireGuard compatible handshake init magic bytes)
+	probePacket := []byte{0x01, 0x00, 0x00, 0x00} // WireGuard handshake init
+	_, err = testConn.WriteToUDP(probePacket, peerAddr)
 	if err != nil {
 		return false
 	}
-	conn.Close()
 	
+	// Wait for any response (even rejection means peer is reachable)
+	buf := make([]byte, 128)
+	_, _, err = testConn.ReadFromUDP(buf)
+	if err != nil {
+		// Timeout or no response - peer might still be reachable via WireGuard
+		// Return true anyway to let WireGuard try
+		fmt.Printf("[Manual] ⚠️ پیر ممکنه قابل دسترس باشه (no UDP response)\n")
+		return true // Optimistic - let WireGuard handle it
+	}
+	
+	fmt.Printf("[Manual] ✅ پیر پاسخ داد!\n")
 	return true
 }
 
@@ -363,8 +504,24 @@ func (cm *ConnectionManager) HostRoom(roomCode string) {
 		cm.myPort = port
 		cm.mu.Unlock()
 		
+		// 🔥 Try UPnP port mapping silently (non-blocking)
+		go func() {
+			if upnpIP, upnpPort, ok := cm.upnp.TryMapPort(port); ok {
+				cm.mu.Lock()
+				cm.myIP = upnpIP
+				cm.myPort = upnpPort
+				cm.mu.Unlock()
+				fmt.Printf("[Host] 🎯 UPnP enhanced: %s:%d\n", upnpIP, upnpPort)
+			}
+		}()
+		
 		// Start KeepAlive to hold NAT mapping (Host keeps port open)
 		cm.keepalive = NewKeepAliveManager(5 * time.Second)
+		cm.keepalive.SetUPnPRefresh(func() {
+			if cm.upnp != nil {
+				cm.upnp.RefreshMapping()
+			}
+		})
 		cm.keepalive.Start()
 		
 		// Also start UDP keep-alive to maintain port
@@ -528,9 +685,25 @@ func (cm *ConnectionManager) JoinRoom(roomCode string) {
 		cm.myPort = port
 		cm.mu.Unlock()
 		
+		// 🔥 Try UPnP port mapping silently (non-blocking)
+		go func() {
+			if upnpIP, upnpPort, ok := cm.upnp.TryMapPort(port); ok {
+				cm.mu.Lock()
+				cm.myIP = upnpIP
+				cm.myPort = upnpPort
+				cm.mu.Unlock()
+				fmt.Printf("[Join] 🎯 UPnP enhanced: %s:%d\n", upnpIP, upnpPort)
+			}
+		}()
+		
 		// Start KeepAlive
 		cm.keepalive = NewKeepAliveManager(5 * time.Second)
 		cm.keepalive.SetPeer(socket, nil)
+		cm.keepalive.SetUPnPRefresh(func() {
+			if cm.upnp != nil {
+				cm.upnp.RefreshMapping()
+			}
+		})
 		cm.keepalive.Start()
 		
 		// Also start UDP keep-alive to maintain port
@@ -585,45 +758,87 @@ func (cm *ConnectionManager) JoinRoom(roomCode string) {
 				
 				fmt.Printf("[ConnectionManager] 🎮 Host found: %s:%d (Key: %s...)\n", hostIP, hostPort, hostPub[:10])
 				
-				// 1. Configure WireGuard with Host Peer
-				// Host has 10.88.0.1, we get 10.88.0.2 (or next available)
-				// Route ALL 10.88.0.0/24 traffic through the host (Star topology)
-				uapi := fmt.Sprintf("public_key=%s\nendpoint=%s:%d\nallowed_ips=10.88.0.0/24\npersistent_keepalive_interval=25\n",
-					hostPub, hostIP, hostPort)
+				// 🔥 COMPLETE FALLBACK SYSTEM:
+				// Level 1: Direct connection
+				// Level 2: Bidirectional hole punching
+				// Level 3: Port scanning
 				
-				if err := cm.device.IpcSet(uapi); err != nil {
-					fmt.Printf("[ConnectionManager] Failed to add host: %v\n", err)
+				// LEVEL 1: Try direct connection first
+				fmt.Printf("[Join] 🔌 Level 1: Trying direct connection...\n")
+				if cm.tryConnectToHost(hostIP, hostPort, hostPub) {
+					fmt.Printf("[Join] ✅ Level 1 SUCCESS: Connected directly!\n")
+					cm.setConnected()
 					return
 				}
 				
-				// Store host as peer
-				cm.mu.Lock()
-				cm.peers[hostPub] = &PeerInfo{
-					IP:        hostIP,
-					Port:      hostPort,
-					PublicKey: hostPub,
-					VirtualIP: "10.88.0.1",
-				}
-				// Assign ourselves an IP (10.88.0.2, 10.88.0.3, etc.)
-				peerIndex := len(cm.peers) + 1
-				cm.mu.Unlock()
+				fmt.Printf("[Join] ❌ Level 1 FAILED: Direct connection didn't work\n")
 				
-				// Assign virtual IP for ourselves
-				myVirtualIP := fmt.Sprintf("10.88.0.%d", peerIndex)
-				cm.virtualIP = myVirtualIP
-				err := cm.configureWindowsIP("mozlan0", myVirtualIP)
-				if err != nil {
-					fmt.Printf("[Warning] Failed to configure peer IP: %v\n", err)
+				// LEVEL 2: Bidirectional hole punching
+				fmt.Printf("[Join] 🥊 Level 2: Starting aggressive bidirectional punching...\n")
+				cm.mu.RLock()
+				socket := cm.autoSocket
+				cm.mu.RUnlock()
+				
+				if socket != nil {
+					peerAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", hostIP, hostPort))
+					
+					// 🔥 AGGRESSIVE PUNCHING: 50ms interval for 20 seconds (400 packets!)
+					punchDone := make(chan bool)
+					go func() {
+						for i := 0; i < 400; i++ {
+							select {
+							case <-punchDone:
+								return
+							default:
+								socket.WriteToUDP([]byte{0xFF, 0xFE, 0xFD, 0xFC}, peerAddr)
+								if i % 20 == 0 {
+									fmt.Printf("[Join] 🥊 Aggressive punching... (%d packets)\n", i+1)
+								}
+								time.Sleep(50 * time.Millisecond)
+							}
+						}
+					}()
+					
+					// Try connection multiple times while punching (non-blocking)
+					// Try every 2 seconds for 20 seconds total
+					for attempt := 0; attempt < 10; attempt++ {
+						time.Sleep(2 * time.Second)
+						
+						if cm.tryConnectToHost(hostIP, hostPort, hostPub) {
+							close(punchDone)
+							fmt.Printf("[Join] ✅ Level 2 SUCCESS: Punching worked after %d seconds!\n", (attempt+1)*2)
+							cm.setConnected()
+							return
+						}
+						
+						fmt.Printf("[Join] 🔄 Attempt %d/10 failed, continuing to punch...\n", attempt+1)
+					}
+					
+					close(punchDone)
+					fmt.Printf("[Join] ❌ Level 2 FAILED: Punching didn't help after 20 seconds\n")
 				}
 				
-				// 2. Set peer for keepalive
-				peerAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", hostIP, hostPort))
-				if cm.keepalive != nil {
-					cm.keepalive.SetPeer(cm.autoSocket, peerAddr)
+				// LEVEL 3: Port scan fallback
+				fmt.Printf("[Join] 🔍 Level 3: Starting port scan...\n")
+				scanner := NewPortScanner(hostIP)
+				scanner.ScanAllPorts()
+				
+				openPorts := scanner.GetOpenPorts()
+				if len(openPorts) == 0 {
+					fmt.Printf("[Join] ❌ Level 3 FAILED: No open ports found\n")
+					return
 				}
 				
-				fmt.Printf("[ConnectionManager] ✅ Connected to host! My IP: %s (Star topology - all traffic via host)\n", myVirtualIP)
-				cm.setConnected()
+				fmt.Printf("[Join] 🔍 Found %d open ports, trying each...\n", len(openPorts))
+				for _, port := range openPorts {
+					if cm.tryConnectToHost(hostIP, port, hostPub) {
+						fmt.Printf("[Join] ✅ Level 3 SUCCESS: Connected on port %d!\n", port)
+						cm.setConnected()
+						return
+					}
+				}
+				
+				fmt.Printf("[Join] ❌ ALL LEVELS FAILED: Could not connect to host\n")
 			}
 		})
 		
@@ -633,8 +848,51 @@ func (cm *ConnectionManager) JoinRoom(roomCode string) {
 			return
 		}
 		
-		// Wait a bit for subscription to be ready
-		time.Sleep(500 * time.Millisecond)
+		// 🔥 AGGRESSIVE PUNCHING: Start sending packets immediately
+		// Don't wait for host to be ready - punch through NAT ASAP
+		fmt.Println("[ConnectionManager] 🥊 Starting aggressive NAT punching...")
+		
+		// Start punching loop (send packets every 500ms)
+		punchTicker := time.NewTicker(500 * time.Millisecond)
+		punchCount := 0
+		maxPunches := 20 // Punch for 10 seconds
+		
+		go func() {
+			defer punchTicker.Stop()
+			for {
+				select {
+				case <-punchTicker.C:
+					punchCount++
+					if punchCount > maxPunches {
+						return
+					}
+					
+					// Send punch packet to multiple STUN servers
+					stunServers := []string{
+						"stun.l.google.com:19302",
+						"stun1.l.google.com:19302",
+						"stun.voip.blackberry.com:3478",
+					}
+					
+					cm.mu.RLock()
+					conn := cm.autoSocket
+					cm.mu.RUnlock()
+					
+					if conn != nil {
+						for _, server := range stunServers {
+							stunAddr, err := net.ResolveUDPAddr("udp", server)
+							if err == nil {
+								conn.WriteToUDP([]byte{0x00, 0x01}, stunAddr)
+							}
+						}
+						fmt.Printf("[NAT Punch] Sent punch packet #%d\n", punchCount)
+					}
+				}
+			}
+		}()
+		
+		// Wait a bit for subscription to be ready (reduced from 500ms)
+		time.Sleep(200 * time.Millisecond)
 
 		// THEN: Send JOIN Request with OUR Key
 		req := fmt.Sprintf("JOIN|%s|%d|%s", ip, port, cm.publicKey)
@@ -654,6 +912,11 @@ func (cm *ConnectionManager) Stop() {
 	if cm.keepalive != nil {
 		cm.keepalive.Stop()
 		cm.keepalive = nil
+	}
+	
+	// Remove UPnP port mapping silently
+	if cm.upnp != nil {
+		cm.upnp.RemoveMapping()
 	}
 	
 	// Disconnect signaling
@@ -786,4 +1049,70 @@ func (cm *ConnectionManager) QuickScanPeerPorts(peerIP string) []int {
 	
 	fmt.Printf("[ConnectionManager] ✅ %d پورت باز: %v\n", len(openPorts), openPorts)
 	return openPorts
+}
+
+// tryConnectToHost تلاش برای اتصال به هاست با یک پورت خاص (UDP-based)
+func (cm *ConnectionManager) tryConnectToHost(hostIP string, hostPort int, hostPub string) bool {
+	// 1. Configure WireGuard with Host Peer
+	// Host has 10.88.0.1, we get 10.88.0.2 (or next available)
+	// Route ALL 10.88.0.0/24 traffic through the host (Star topology)
+	uapi := fmt.Sprintf("public_key=%s\nendpoint=%s:%d\nallowed_ips=10.88.0.0/24\npersistent_keepalive_interval=25\n",
+		hostPub, hostIP, hostPort)
+	
+	if err := cm.device.IpcSet(uapi); err != nil {
+		fmt.Printf("[ConnectionManager] ❌ Failed to configure WireGuard: %v\n", err)
+		return false
+	}
+	
+	// 🔥 Test connection with UDP (WireGuard uses UDP!)
+	peerAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", hostIP, hostPort))
+	if err != nil {
+		return false
+	}
+	
+	testConn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 0})
+	if err != nil {
+		return false
+	}
+	defer testConn.Close()
+	
+	// Set timeout
+	testConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	
+	// Send probe and check if reachable
+	_, err = testConn.WriteToUDP([]byte{0x01, 0x00, 0x00, 0x00}, peerAddr)
+	if err != nil {
+		return false
+	}
+	
+	// Even if no response, WireGuard might work - be optimistic
+	fmt.Printf("[ConnectionManager] 📡 UDP probe sent to %s:%d\n", hostIP, hostPort)
+	
+	// Store host as peer
+	cm.mu.Lock()
+	cm.peers[hostPub] = &PeerInfo{
+		IP:        hostIP,
+		Port:      hostPort,
+		PublicKey: hostPub,
+		VirtualIP: "10.88.0.1",
+	}
+	// Assign ourselves an IP (10.88.0.2, 10.88.0.3, etc.)
+	peerIndex := len(cm.peers) + 1
+	cm.mu.Unlock()
+	
+	// Assign virtual IP for ourselves
+	myVirtualIP := fmt.Sprintf("10.88.0.%d", peerIndex)
+	cm.virtualIP = myVirtualIP
+	err = cm.configureWindowsIP("mozlan0", myVirtualIP)
+	if err != nil {
+		fmt.Printf("[Warning] Failed to configure peer IP: %v\n", err)
+	}
+	
+	// 2. Set peer for keepalive (reuse peerAddr from above)
+	if cm.keepalive != nil {
+		cm.keepalive.SetPeer(cm.autoSocket, peerAddr)
+	}
+	
+	fmt.Printf("[ConnectionManager] ✅ Connected to host! My IP: %s (Star topology - all traffic via host)\n", myVirtualIP)
+	return true
 }

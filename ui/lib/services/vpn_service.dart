@@ -2,6 +2,7 @@ import 'dart:ffi';
 import 'dart:io';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
+import 'logger_service.dart';
 
 // Typedefs
 typedef InitInfoFunc = Void Function();
@@ -46,10 +47,25 @@ typedef QuickScanPorts = int Function(Pointer<Utf8> ip);
 typedef GetOpenPortsFunc = Pointer<Utf8> Function(Pointer<Utf8> ip);
 typedef GetOpenPorts = Pointer<Utf8> Function(Pointer<Utf8> ip);
 
+// Core Logging Functions
+typedef GetCoreLogsFunc = Pointer<Utf8> Function();
+typedef GetCoreLogs = Pointer<Utf8> Function();
+
+typedef GetLatestCoreLogsFunc = Pointer<Utf8> Function(Int32 count);
+typedef GetLatestCoreLogs = Pointer<Utf8> Function(int count);
+
+typedef GetCoreLogCountFunc = Int32 Function();
+typedef GetCoreLogCount = int Function();
+
+typedef ClearCoreLogsFunc = Void Function();
+typedef ClearCoreLogs = void Function();
+
 class VpnService {
   static final VpnService _instance = VpnService._internal();
   factory VpnService() => _instance;
 
+  final LoggerService _logger = LoggerService();
+  
   late DynamicLibrary _dylib;
   late InitInfo _initInfo;
   late StartHost _startHost;
@@ -65,6 +81,12 @@ class VpnService {
   late ScanPeerPorts _scanPeerPorts;
   late QuickScanPorts _quickScanPorts;
   late GetOpenPorts _getOpenPorts;
+  
+  // Core Logging
+  GetCoreLogs? _getCoreLogs;
+  GetLatestCoreLogs? _getLatestCoreLogs;
+  GetCoreLogCount? _getCoreLogCount;
+  ClearCoreLogs? _clearCoreLogs;
 
   bool _isInitialized = false;
 
@@ -73,39 +95,63 @@ class VpnService {
   }
 
   void _loadLibrary() {
-    if (Platform.isWindows) {
-      try {
+    try {
+      if (Platform.isWindows) {
+        _logger.log('VPN', 'Loading mozlan_core.dll', LogLevel.info);
         _dylib = DynamicLibrary.open('mozlan_core.dll');
-        
-        _initInfo = _dylib.lookup<NativeFunction<InitInfoFunc>>('InitInfo').asFunction();
-        _startHost = _dylib.lookup<NativeFunction<StartHostFunc>>('StartHost').asFunction();
-        _startJoin = _dylib.lookup<NativeFunction<StartJoinFunc>>('StartJoin').asFunction();
-        _startManualMode = _dylib.lookup<NativeFunction<StartManualModeFunc>>('StartManualMode').asFunction();
-        _finalizeManual = _dylib.lookup<NativeFunction<FinalizeManualFunc>>('FinalizeManual').asFunction();
-        _stopConnection = _dylib.lookup<NativeFunction<StopConnectionFunc>>('StopConnection').asFunction();
-        _getConnectionState = _dylib.lookup<NativeFunction<GetConnectionStateFunc>>('GetConnectionState').asFunction();
-        _getTrafficStats = _dylib.lookup<NativeFunction<GetTrafficStatsFunc>>('GetTrafficStats').asFunction();
-        _freeCString = _dylib.lookup<NativeFunction<FreeCStringFunc>>('FreeCString').asFunction();
-        _getLatency = _dylib.lookup<NativeFunction<GetLatencyFunc>>('GetLatency').asFunction();
-        _getSelfEndpoint = _dylib.lookup<NativeFunction<GetSelfEndpointFunc>>('GetSelfEndpoint').asFunction();
-        _scanPeerPorts = _dylib.lookup<NativeFunction<ScanPeerPortsFunc>>('ScanPeerPorts').asFunction();
-        _quickScanPorts = _dylib.lookup<NativeFunction<QuickScanPortsFunc>>('QuickScanPorts').asFunction();
-        _getOpenPorts = _dylib.lookup<NativeFunction<GetOpenPortsFunc>>('GetOpenPorts').asFunction();
-        
-        _initInfo();
-        _isInitialized = true;
-      } catch (e) {
-        // Failed to load VPN library
-        debugPrint("Failed to load VPN library: $e");
+      } else if (Platform.isAndroid) {
+        _logger.log('VPN', 'Loading libmozlan_core.so', LogLevel.info);
+        _dylib = DynamicLibrary.open('libmozlan_core.so');
+      } else {
+        _logger.log('VPN', 'Unsupported platform: ${Platform.operatingSystem}', LogLevel.error);
+        return;
       }
+
+      _initInfo = _dylib.lookup<NativeFunction<InitInfoFunc>>('InitInfo').asFunction();
+      _startHost = _dylib.lookup<NativeFunction<StartHostFunc>>('StartHost').asFunction();
+      _startJoin = _dylib.lookup<NativeFunction<StartJoinFunc>>('StartJoin').asFunction();
+      _startManualMode = _dylib.lookup<NativeFunction<StartManualModeFunc>>('StartManualMode').asFunction();
+      _finalizeManual = _dylib.lookup<NativeFunction<FinalizeManualFunc>>('FinalizeManual').asFunction();
+      _stopConnection = _dylib.lookup<NativeFunction<StopConnectionFunc>>('StopConnection').asFunction();
+      _getConnectionState = _dylib.lookup<NativeFunction<GetConnectionStateFunc>>('GetConnectionState').asFunction();
+      _getTrafficStats = _dylib.lookup<NativeFunction<GetTrafficStatsFunc>>('GetTrafficStats').asFunction();
+      _freeCString = _dylib.lookup<NativeFunction<FreeCStringFunc>>('FreeCString').asFunction();
+      _getLatency = _dylib.lookup<NativeFunction<GetLatencyFunc>>('GetLatency').asFunction();
+      _getSelfEndpoint = _dylib.lookup<NativeFunction<GetSelfEndpointFunc>>('GetSelfEndpoint').asFunction();
+      _scanPeerPorts = _dylib.lookup<NativeFunction<ScanPeerPortsFunc>>('ScanPeerPorts').asFunction();
+      _quickScanPorts = _dylib.lookup<NativeFunction<QuickScanPortsFunc>>('QuickScanPorts').asFunction();
+      _getOpenPorts = _dylib.lookup<NativeFunction<GetOpenPortsFunc>>('GetOpenPorts').asFunction();
+      
+      // Core Logging - Optional (may not exist in older builds)
+      try {
+        _getCoreLogs = _dylib.lookup<NativeFunction<GetCoreLogsFunc>>('GetCoreLogs').asFunction();
+        _getLatestCoreLogs = _dylib.lookup<NativeFunction<GetLatestCoreLogsFunc>>('GetLatestCoreLogs').asFunction();
+        _getCoreLogCount = _dylib.lookup<NativeFunction<GetCoreLogCountFunc>>('GetCoreLogCount').asFunction();
+        _clearCoreLogs = _dylib.lookup<NativeFunction<ClearCoreLogsFunc>>('ClearCoreLogs').asFunction();
+        _logger.log('VPN', 'Core logging functions loaded', LogLevel.info);
+      } catch (e) {
+        _logger.log('VPN', 'Core logging not available: $e', LogLevel.warning);
+      }
+
+      _initInfo();
+      _isInitialized = true;
+      _logger.log('VPN', 'VPN core initialized successfully', LogLevel.info);
+    } catch (e) {
+      _logger.log('VPN', 'Failed to load VPN library: $e', LogLevel.critical);
+      debugPrint("Failed to load VPN library: $e");
+      _isInitialized = false;
     }
   }
 
   void hostRoom(String code) {
     if (!_isInitialized) return;
+    _logger.log('VPN', 'Starting host mode with code: $code', LogLevel.info);
     final codePtr = code.toNativeUtf8();
     try {
       _startHost(codePtr);
+      _logger.log('VPN', 'Host mode started successfully', LogLevel.info);
+    } catch (e) {
+      _logger.log('VPN', 'Failed to start host: $e', LogLevel.error);
     } finally {
       calloc.free(codePtr);
     }
@@ -113,9 +159,13 @@ class VpnService {
 
   void joinRoom(String code) {
     if (!_isInitialized) return;
+    _logger.log('VPN', 'Joining room with code: $code', LogLevel.info);
     final codePtr = code.toNativeUtf8();
     try {
       _startJoin(codePtr);
+      _logger.log('VPN', 'Join request sent successfully', LogLevel.info);
+    } catch (e) {
+      _logger.log('VPN', 'Failed to join room: $e', LogLevel.error);
     } finally {
       calloc.free(codePtr);
     }
@@ -123,19 +173,27 @@ class VpnService {
 
   String startManualMode() {
     if (!_isInitialized) return "ERROR";
+    _logger.log('VPN', 'Starting manual mode', LogLevel.info);
     Pointer<Utf8> resultPtr = _startManualMode();
-    if (resultPtr == nullptr) return "ERROR";
+    if (resultPtr == nullptr) {
+      _logger.log('VPN', 'Manual mode returned null', LogLevel.error);
+      return "ERROR";
+    }
     String result = resultPtr.toDartString();
-    // Free the C string allocated by Go
+    _logger.log('VPN', 'Manual mode endpoint: $result', LogLevel.info);
     _freeCString(resultPtr);
     return result;
   }
 
   void finalizeManual(String ip, int port) {
     if (!_isInitialized) return;
+    _logger.log('VPN', 'Finalizing manual connection to $ip:$port', LogLevel.info);
     final ipPtr = ip.toNativeUtf8();
     try {
       _finalizeManual(ipPtr, port);
+      _logger.log('VPN', 'Manual connection finalized', LogLevel.info);
+    } catch (e) {
+      _logger.log('VPN', 'Failed to finalize manual connection: $e', LogLevel.error);
     } finally {
       calloc.free(ipPtr);
     }
@@ -143,7 +201,13 @@ class VpnService {
 
   void stop() {
     if (!_isInitialized) return;
-    _stopConnection();
+    _logger.log('VPN', 'Stopping VPN connection', LogLevel.info);
+    try {
+      _stopConnection();
+      _logger.log('VPN', 'VPN connection stopped', LogLevel.info);
+    } catch (e) {
+      _logger.log('VPN', 'Error stopping connection: $e', LogLevel.error);
+    }
   }
 
   // 0=Disc, 1=Connecting, 2=Connected, 4=Host, 5=ManualReady
@@ -191,9 +255,15 @@ class VpnService {
   /// Returns: تعداد پورت‌های باز
   int scanPeerPorts(String ip) {
     if (!_isInitialized) return 0;
+    _logger.log('PortScan', 'Starting full port scan on $ip', LogLevel.info);
     final ipPtr = ip.toNativeUtf8();
     try {
-      return _scanPeerPorts(ipPtr);
+      final result = _scanPeerPorts(ipPtr);
+      _logger.log('PortScan', 'Full scan completed: $result ports found', LogLevel.info);
+      return result;
+    } catch (e) {
+      _logger.log('PortScan', 'Port scan failed: $e', LogLevel.error);
+      return 0;
     } finally {
       calloc.free(ipPtr);
     }
@@ -203,9 +273,15 @@ class VpnService {
   /// Returns: تعداد پورت‌های باز
   int quickScanPorts(String ip) {
     if (!_isInitialized) return 0;
+    _logger.log('PortScan', 'Starting quick port scan on $ip', LogLevel.info);
     final ipPtr = ip.toNativeUtf8();
     try {
-      return _quickScanPorts(ipPtr);
+      final result = _quickScanPorts(ipPtr);
+      _logger.log('PortScan', 'Quick scan completed: $result ports found', LogLevel.info);
+      return result;
+    } catch (e) {
+      _logger.log('PortScan', 'Quick scan failed: $e', LogLevel.error);
+      return 0;
     } finally {
       calloc.free(ipPtr);
     }
@@ -228,4 +304,64 @@ class VpnService {
       calloc.free(ipPtr);
     }
   }
+  
+  // ============== CORE LOGGING ==============
+  
+  /// دریافت تمام لاگ‌های Go Core
+  String getCoreLogs() {
+    if (!_isInitialized || _getCoreLogs == null) return "";
+    try {
+      Pointer<Utf8> resultPtr = _getCoreLogs!();
+      if (resultPtr == nullptr) return "";
+      String result = resultPtr.toDartString();
+      if (result.isNotEmpty) {
+        _freeCString(resultPtr);
+      }
+      return result;
+    } catch (e) {
+      _logger.log('CoreLogs', 'Failed to get core logs: $e', LogLevel.error);
+      return "";
+    }
+  }
+  
+  /// دریافت آخرین N لاگ
+  String getLatestCoreLogs(int count) {
+    if (!_isInitialized || _getLatestCoreLogs == null) return "";
+    try {
+      Pointer<Utf8> resultPtr = _getLatestCoreLogs!(count);
+      if (resultPtr == nullptr) return "";
+      String result = resultPtr.toDartString();
+      if (result.isNotEmpty) {
+        _freeCString(resultPtr);
+      }
+      return result;
+    } catch (e) {
+      _logger.log('CoreLogs', 'Failed to get latest core logs: $e', LogLevel.error);
+      return "";
+    }
+  }
+  
+  /// تعداد لاگ‌های ذخیره شده
+  int getCoreLogCount() {
+    if (!_isInitialized || _getCoreLogCount == null) return 0;
+    try {
+      return _getCoreLogCount!();
+    } catch (e) {
+      return 0;
+    }
+  }
+  
+  /// پاک کردن لاگ‌های Core
+  void clearCoreLogs() {
+    if (!_isInitialized || _clearCoreLogs == null) return;
+    try {
+      _clearCoreLogs!();
+      _logger.log('CoreLogs', 'Core logs cleared', LogLevel.info);
+    } catch (e) {
+      _logger.log('CoreLogs', 'Failed to clear core logs: $e', LogLevel.error);
+    }
+  }
+  
+  /// بررسی اینکه آیا لاگینگ Core فعال هست
+  bool get isCoreLoggingAvailable => _getCoreLogs != null;
 }

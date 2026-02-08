@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../core/theme.dart';
 import 'dashboard.dart';
+import 'settings_screen.dart';
 
 class MainShell extends StatefulWidget {
   const MainShell({super.key});
@@ -15,7 +16,7 @@ class _MainShellState extends State<MainShell> {
   final List<Widget> _pages = [
     const DashboardScreen(),
     const Center(child: Text("تاریخچه اتصالات (بزودی)", style: TextStyle(color: Colors.white54, fontFamily: 'Vazirmatn'))),
-    const Center(child: Text("تنظیمات پیشرفته (بزودی)", style: TextStyle(color: Colors.white54, fontFamily: 'Vazirmatn'))),
+    const SettingsScreen(),
     const Center(child: Text("درباره MozLAN", style: TextStyle(color: Colors.white54, fontFamily: 'Vazirmatn'))),
   ];
 

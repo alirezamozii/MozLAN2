@@ -5,7 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/theme.dart';
 import '../services/vpn_service.dart';
-import '../widgets/port_scan_dialog.dart';
+import '../services/logger_service.dart';
+import 'developer_logs_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -18,6 +19,7 @@ enum DashboardState { idle, hosting, joining, manual, connected }
 
 class _DashboardScreenState extends State<DashboardScreen> with TickerProviderStateMixin {
   final VpnService _vpnService = VpnService();
+  final LoggerService _logger = LoggerService();
   DashboardState _state = DashboardState.idle;
   
   // Data
@@ -37,7 +39,10 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
 
   Timer? _statusTimer;
   Timer? _connectionTimeTimer;
+  Timer? _ipPollingTimer; // Track IP polling timer to prevent multiple
+  Timer? _joinPollingTimer; // Track join polling timer separately
   DateTime? _connectionStartTime;
+  int _lastState = -1; // Track last connection state for logging
   late AnimationController _radarController;
   late AnimationController _pulseController;
   late AnimationController _ringController;
@@ -78,6 +83,8 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
     _ringController.dispose();
     _statusTimer?.cancel();
     _connectionTimeTimer?.cancel();
+    _ipPollingTimer?.cancel(); // Cancel IP polling timer
+    _joinPollingTimer?.cancel(); // Cancel join polling timer
     manualPeerIPCtrl.dispose();
     manualPeerPortCtrl.dispose();
     super.dispose();
@@ -91,7 +98,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
   
   String _toPersianDigits(String input) {
     const english = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
-    const persian = ['?', '?', '?', '?', '?', '?', '?', '?', '?', '?'];
+    const persian = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
     String output = input;
     for (int i = 0; i < 10; i++) {
       output = output.replaceAll(english[i], persian[i]);
@@ -101,6 +108,12 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
 
   void _syncState() {
     final coreState = _vpnService.getState();
+    
+    // Log state changes
+    if (coreState != _lastState) {
+      _logger.log('STATE', 'Connection state changed: $_lastState -> $coreState', LogLevel.info);
+      _lastState = coreState;
+    }
     
     // Update Traffic Stats if connected
     if (coreState == 2) {
@@ -112,7 +125,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
         downloadSpeed = _formatBytes(rx);
         uploadSpeed = _formatBytes(tx);
         // Show real ping if available, otherwise show "????"
-        ping = latency > 0 ? "${_toPersianDigits(latency.toString())} ms" : "????";
+        ping = latency > 0 ? "${_toPersianDigits(latency.toString())} ms" : "---";
       });
     }
 
@@ -145,7 +158,13 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
   }
 
   void _startHosting() {
+    // Cancel any existing IP polling timer first
+    _ipPollingTimer?.cancel();
+    _joinPollingTimer?.cancel();
+    
     final code = (1000 + Random().nextInt(9000)).toString();
+    _logger.log('HOST', 'Starting host with code: $code', LogLevel.info);
+    
     setState(() {
       _state = DashboardState.hosting;
       roomCode = code;
@@ -155,10 +174,11 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
     
     // Poll for Self Endpoint until we get it (check every 500ms for up to 10 seconds)
     int attempts = 0;
-    Timer.periodic(const Duration(milliseconds: 500), (timer) {
+    _ipPollingTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) {
         attempts++;
         if (_state != DashboardState.hosting || attempts > 20) {
            timer.cancel();
+           _ipPollingTimer = null;
            return;
         }
         
@@ -168,11 +188,18 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                myManualIP = endpoint;
            });
            timer.cancel();
+           _ipPollingTimer = null;
         }
     });
   }
 
   void _startJoining() {
+    // Cancel any existing timers first
+    _ipPollingTimer?.cancel();
+    _joinPollingTimer?.cancel();
+    
+    _logger.log('JOIN', 'Starting join mode', LogLevel.info);
+    
     setState(() {
       _state = DashboardState.joining;
       joinInput = "";
@@ -184,10 +211,11 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
     // The actual join will happen in _confirmJoin()
     // For now, we just poll to see if IP becomes available
     int attempts = 0;
-    Timer.periodic(const Duration(milliseconds: 500), (timer) {
+    _ipPollingTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) {
         attempts++;
         if (_state != DashboardState.joining || attempts > 20) {
            timer.cancel();
+           _ipPollingTimer = null;
            return;
         }
         
@@ -197,52 +225,36 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                myManualIP = endpoint;
            });
            timer.cancel();
+           _ipPollingTimer = null;
         }
     });
   }
   
   void _startManual() {
+    // Cancel any existing timers first
+    _ipPollingTimer?.cancel();
+    _joinPollingTimer?.cancel();
+    
+    _logger.log('MANUAL', 'Starting manual mode', LogLevel.info);
+    
     setState(() {
       _state = DashboardState.manual;
-      myManualIP = "?? ??? ??????...";
+      myManualIP = "در حال دریافت...";
     });
     // Async call to not block UI
     Future.delayed(Duration.zero, () {
-      String ipPort = _vpnService.startManualMode();
-      setState(() {
-        myManualIP = ipPort;
-      });
-    });
-  }
-  
-  void _connectManual() {
-    final ip = manualPeerIPCtrl.text;
-    final port = int.tryParse(manualPeerPortCtrl.text) ?? 0;
-    if (ip.isNotEmpty && port > 0) {
-      _vpnService.finalizeManual(ip, port);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Text("?? ??? ?????..."),
-          backgroundColor: AppTheme.primaryYellow.withValues(alpha: 0.9),
-        )
-      );
-    }
-  }
-
-  void _confirmJoin() {
-    if (joinInput.length == 4) {
-      _vpnService.joinRoom(joinInput);
-      
-      // After joining, poll for IP/Port (in case it wasn't available before)
-      setState(() {
-        myManualIP = "در حال دریافت...";
-      });
-      
-      int attempts = 0;
-      Timer.periodic(const Duration(milliseconds: 500), (timer) {
+      String result = _vpnService.startManualMode();
+      if (result == "PENDING") {
+        // Poll for IP
+        int attempts = 0;
+        _ipPollingTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) {
           attempts++;
-          if (_state != DashboardState.joining || attempts > 20) {
+          if (_state != DashboardState.manual || attempts > 20) {
              timer.cancel();
+             _ipPollingTimer = null;
+             if (myManualIP == "در حال دریافت...") {
+                setState(() => myManualIP = "خطا در دریافت IP");
+             }
              return;
           }
           
@@ -252,12 +264,135 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                  myManualIP = endpoint;
              });
              timer.cancel();
+             _ipPollingTimer = null;
+          }
+        });
+      } else {
+        setState(() {
+          myManualIP = result;
+        });
+      }
+    });
+  }
+  
+  void _connectManual() {
+    final ip = manualPeerIPCtrl.text.trim();
+    final portText = manualPeerPortCtrl.text.trim();
+    
+    _logger.log('MANUAL', 'Attempting connection to $ip:$portText', LogLevel.info);
+    
+    if (ip.isEmpty) {
+      _logger.log('MANUAL', 'IP is empty, aborting', LogLevel.warning);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text("لطفا IP پیر را وارد کنید", 
+            style: TextStyle(fontFamily: 'Vazirmatn')),
+          backgroundColor: Colors.red.withValues(alpha: 0.9),
+        )
+      );
+      return;
+    }
+    
+    // پورت اختیاری است - اگر وارد نشده، از پورت پیش‌فرض استفاده می‌شود
+    final port = int.tryParse(portText) ?? 51820; // پورت پیش‌فرض WireGuard
+    
+    // نمایش پیام در حال اتصال
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Row(
+          children: [
+            const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                valueColor: AlwaysStoppedAnimation<Color>(Colors.black),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Text(
+              portText.isEmpty 
+                ? "در حال اتصال و اسکن خودکار پورت‌ها..." 
+                : "در حال اتصال به پورت $port...",
+              style: const TextStyle(fontFamily: 'Vazirmatn'),
+            ),
+          ],
+        ),
+        backgroundColor: AppTheme.primaryYellow.withValues(alpha: 0.9),
+        duration: const Duration(seconds: 3),
+      )
+    );
+    
+    // اتصال با سیستم Fallback خودکار
+    _vpnService.finalizeManual(ip, port);
+  }
+
+  void _confirmJoin() {
+    if (joinInput.length == 4) {
+      _logger.log('JOIN', 'Confirming join with code: $joinInput', LogLevel.info);
+      
+      // Cancel any existing join polling timer first!
+      _joinPollingTimer?.cancel();
+      
+      _vpnService.joinRoom(joinInput);
+      
+      // After joining, poll for IP/Port (in case it wasn't available before)
+      setState(() {
+        myManualIP = "در حال دریافت...";
+      });
+      
+      int attempts = 0;
+      _joinPollingTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) {
+          attempts++;
+          
+          // Log every 5 attempts
+          if (attempts % 5 == 0) {
+            _logger.log('JOIN', 'Polling for endpoint... attempt $attempts', LogLevel.debug);
+          }
+          
+          if (_state != DashboardState.joining || attempts > 40) {
+             if (attempts > 40) {
+               _logger.log('JOIN', 'Polling timeout after $attempts attempts', LogLevel.warning);
+             }
+             timer.cancel();
+             _joinPollingTimer = null;
+             return;
+          }
+          
+          String endpoint = _vpnService.getSelfEndpoint();
+          if (endpoint.isNotEmpty) {
+             _logger.log('JOIN', 'Got endpoint: $endpoint', LogLevel.info);
+             setState(() {
+                 myManualIP = endpoint;
+             });
+             timer.cancel();
+             _joinPollingTimer = null;
+          }
+          
+          // Check connection state
+          int state = _vpnService.getState();
+          if (state == 2) {
+            _logger.log('JOIN', 'Connected successfully!', LogLevel.info);
+            timer.cancel();
+            _joinPollingTimer = null;
+          } else if (state == 0 && attempts > 10) {
+            _logger.log('JOIN', 'Connection failed - state returned to disconnected', LogLevel.error);
+            timer.cancel();
+            _joinPollingTimer = null;
           }
       });
     }
   }
 
   void _cancel() {
+    _logger.log('CANCEL', 'User cancelled operation', LogLevel.info);
+    
+    // Cancel all polling timers to prevent memory leaks
+    _ipPollingTimer?.cancel();
+    _ipPollingTimer = null;
+    _joinPollingTimer?.cancel();
+    _joinPollingTimer = null;
+    
     _vpnService.stop();
     setState(() {
       _state = DashboardState.idle;
@@ -318,7 +453,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                 child: TextButton.icon(
                   onPressed: _cancel,
                   icon: const Icon(Icons.close, color: Colors.white38),
-                  label: const Text("???", style: TextStyle(color: Colors.white38, fontFamily: 'Vazirmatn')),
+                  label: const Text("لغو", style: TextStyle(color: Colors.white38, fontFamily: 'Vazirmatn')),
                 ),
               ),
             ),
@@ -381,11 +516,10 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                   Expanded(child: Center(child: _buildCommandDeck()))
                 else
                    // If not idle, we might show tips or chat in future. For now, show Cancel button nicely
-                   Column(
-                     children: [
-                       const Spacer(),
-                       if (_state != DashboardState.connected)
-                        Container(
+                   Expanded(
+                     child: Center(
+                       child: _state != DashboardState.connected
+                        ? Container(
                           margin: const EdgeInsets.only(bottom: 20),
                           child: InkWell(
                             onTap: _cancel,
@@ -402,16 +536,16 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                                 children: [
                                   Icon(Icons.close, color: Colors.white70),
                                   SizedBox(width: 8),
-                                  Text("??? ??????", style: TextStyle(
+                                  Text("لغو اتصال", style: TextStyle(
                                     color: Colors.white70, fontFamily: 'Vazirmatn'
                                   )),
                                 ],
                               ),
                             ),
                           ),
-                        ),
-                        const Spacer(),
-                     ],
+                        )
+                        : const SizedBox.shrink(),
+                     ),
                    )
               ],
             ),
@@ -468,10 +602,27 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                     ),
                     child: Row(
                       children: [
+                        // Developer Logs Button
+                        GestureDetector(
+                          onTap: () {
+                            Navigator.push(context, MaterialPageRoute(
+                              builder: (_) => const DeveloperLogsScreen(),
+                            ));
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.all(4),
+                            margin: const EdgeInsets.only(right: 8),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.1),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: const Icon(Icons.terminal, size: 14, color: Colors.white60),
+                          ),
+                        ),
                         Icon(Icons.fingerprint, size: 16, color: AppTheme.primaryYellow.withValues(alpha: 0.8)),
                         const SizedBox(width: 8),
                         Text(mozID, style: const TextStyle(
-                          fontFamily: 'Courier', fontWeight: FontWeight.bold, 
+                          fontFamily: 'Vazirmatn', fontWeight: FontWeight.bold, 
                           color: Colors.white70, fontSize: 12, letterSpacing: 1
                         )),
                       ],
@@ -508,7 +659,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                 ),
                 const SizedBox(width: 10),
                 Text(
-                  isSecured ? "??? | SECURED" : "??? | DISCONNECTED",
+                  isSecured ? "متصل | SECURED" : "قطع | DISCONNECTED",
                   style: TextStyle(
                     color: isSecured ? AppTheme.primaryYellow : Colors.white60,
                     fontSize: 11, letterSpacing: 1.5, fontWeight: FontWeight.bold,
@@ -593,7 +744,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
               ),
               const SizedBox(height: 30),
               Text(
-                "????? ?????",
+                "ورود به اتاق",
                 style: TextStyle(
                   color: Colors.white.withValues(alpha: 0.3),
                   fontSize: 18,
@@ -684,13 +835,13 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                   const Icon(Icons.public, color: AppTheme.primaryYellow, size: 16),
                   const SizedBox(width: 8),
                   Text(myManualIP, style: const TextStyle(
-                      color: Colors.white70, fontFamily: 'Courier', fontSize: 13, fontWeight: FontWeight.bold
+                      color: Colors.white70, fontFamily: 'Vazirmatn', fontSize: 13, fontWeight: FontWeight.bold
                   )),
                ]
             )
           ),
         const SizedBox(height: 30),
-        const Text("???? ????? ??", style: TextStyle(
+        const Text("کد اتاق شما", style: TextStyle(
           color: Colors.white54, letterSpacing: 2, fontFamily: 'Vazirmatn'
         )),
         const SizedBox(height: 12),
@@ -705,7 +856,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                   children: [
                     Icon(Icons.check_circle, color: Colors.white, size: 18),
                     SizedBox(width: 10),
-                    Text("?? ??? ??! ?", style: TextStyle(fontFamily: 'Vazirmatn')),
+                    Text("کد کپی شد!", style: TextStyle(fontFamily: 'Vazirmatn')),
                   ],
                 ),
                 backgroundColor: AppTheme.primaryYellow.withValues(alpha: 0.9),
@@ -726,7 +877,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
               children: [
                 Text(_toPersianDigits(roomCode), style: const TextStyle(
                   fontSize: 48, fontWeight: FontWeight.bold, color: Colors.white, 
-                  letterSpacing: 15, fontFamily: 'Courier'
+                  letterSpacing: 15, fontFamily: 'Vazirmatn'
                 )),
                 const SizedBox(width: 16),
                 Icon(Icons.copy, color: AppTheme.primaryYellow.withValues(alpha: 0.7), size: 24),
@@ -735,7 +886,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
           ),
         ),
         const SizedBox(height: 8),
-        Text("???? ??? ???? ????", style: TextStyle(
+        Text("برای ورود دوستان", style: TextStyle(
           color: Colors.white.withValues(alpha: 0.3), fontSize: 11, fontFamily: 'Vazirmatn'
         )),
         const SizedBox(height: 16),
@@ -751,7 +902,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
               ),
             ),
             const SizedBox(width: 10),
-            const Text("?? ?????? ??????...", style: TextStyle(
+            const Text("در حال اتصال...", style: TextStyle(
               color: AppTheme.primaryYellow, fontFamily: 'Vazirmatn', fontSize: 14
             )),
           ],
@@ -767,7 +918,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
         const Text("کد اتاق را وارد کنید", style: TextStyle(
           color: Colors.white54, fontFamily: 'Vazirmatn', fontSize: 16
         )),
-        const SizedBox(height: 24),
+        const SizedBox(height: 12),
         
         // Code Display
         Container(
@@ -781,13 +932,13 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
             _toPersianDigits(joinInput.padRight(4, '●')), 
             style: const TextStyle(
               fontSize: 48, fontWeight: FontWeight.bold, color: Colors.white, 
-              letterSpacing: 20, fontFamily: 'Courier'
+              letterSpacing: 20, fontFamily: 'Vazirmatn'
             )
           ),
         ),
         
         // My IP Display (same as Host)
-        const SizedBox(height: 15),
+        const SizedBox(height: 8),
         if (myManualIP != "در حال دریافت..." && myManualIP.isNotEmpty)
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -802,13 +953,13 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                   const Icon(Icons.public, color: AppTheme.primaryYellow, size: 16),
                   const SizedBox(width: 8),
                   Text(myManualIP, style: const TextStyle(
-                      color: Colors.white70, fontFamily: 'Courier', fontSize: 13, fontWeight: FontWeight.bold
+                      color: Colors.white70, fontFamily: 'Vazirmatn', fontSize: 13, fontWeight: FontWeight.bold
                   )),
                ]
             )
           ),
         
-        const SizedBox(height: 30),
+        const SizedBox(height: 16),
         
         // Connect Button - Only show when 4 digits entered
         if (joinInput.length == 4)
@@ -837,8 +988,8 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
             ),
           ),
         
-        const SizedBox(height: 10),
-        _buildNumpad(),
+        const SizedBox(height: 4),
+      _buildNumpad(),
       ],
     );
   }
@@ -853,7 +1004,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
               color: AppTheme.primaryYellow.withValues(alpha: 0.1),
               borderRadius: BorderRadius.circular(30),
             ),
-            child: const Text("???? ???? | MANUAL", style: TextStyle(
+            child: const Text("حالت دستی | MANUAL", style: TextStyle(
               color: AppTheme.primaryYellow, fontWeight: FontWeight.bold, 
               letterSpacing: 2, fontFamily: 'Vazirmatn', fontSize: 12
             )),
@@ -863,7 +1014,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
           // My Address Card
           GestureDetector(
             onTap: () {
-              if (myManualIP != "?? ??? ??????..." && myManualIP != "ERROR") {
+              if (myManualIP != "در حال دریافت..." && myManualIP != "ERROR") {
                 Clipboard.setData(ClipboardData(text: myManualIP));
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
@@ -871,7 +1022,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                       children: [
                         Icon(Icons.check_circle, color: Colors.white, size: 18),
                         SizedBox(width: 10),
-                        Text("???? ??? ??! ?", style: TextStyle(fontFamily: 'Vazirmatn')),
+                        Text("آدرس کپی شد!", style: TextStyle(fontFamily: 'Vazirmatn')),
                       ],
                     ),
                     backgroundColor: AppTheme.primaryYellow.withValues(alpha: 0.9),
@@ -902,7 +1053,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                     children: [
                       Icon(Icons.location_on, color: AppTheme.primaryYellow, size: 18),
                       SizedBox(width: 8),
-                      Text("???? ??? (???? ??? ???? ????):", style: TextStyle(
+                      Text("آدرس شما (برای دادن به دوست):", style: TextStyle(
                         color: Colors.white70, fontFamily: 'Vazirmatn', fontSize: 13
                       )),
                     ],
@@ -912,7 +1063,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       Text(myManualIP, style: const TextStyle(
-                        fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white, fontFamily: 'Courier'
+                        fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white, fontFamily: 'Vazirmatn'
                       )),
                       const SizedBox(width: 12),
                       Icon(Icons.copy, color: AppTheme.primaryYellow.withValues(alpha: 0.7), size: 20),
@@ -930,7 +1081,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                       children: [
                         Icon(Icons.check_circle, color: Colors.greenAccent, size: 14),
                         SizedBox(width: 6),
-                        Text("???? ??? | Keep-Alive ????", style: TextStyle(
+                        Text("پورت باز | Keep-Alive فعال", style: TextStyle(
                           color: Colors.greenAccent, fontSize: 10, fontFamily: 'Vazirmatn'
                         )),
                       ],
@@ -945,70 +1096,46 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
           // Peer Input Fields
           _buildGlassTextField(
             controller: manualPeerIPCtrl, 
-            label: "????? ????", 
-            hint: "????: 185.220.x.x",
+            label: "آدرس دوست", 
+            hint: "مثال: 185.220.x.x",
             icon: Icons.computer
           ),
           const SizedBox(height: 16),
           _buildGlassTextField(
             controller: manualPeerPortCtrl, 
-            label: "پورت پیر", 
-            hint: "مثال: 51820",
+            label: "پورت پیر (اختیاری)", 
+            hint: "پیش‌فرض: 51820 - خالی بگذارید برای اسکن خودکار",
             icon: Icons.numbers,
             isNumber: true
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 24),
           
-          // Port Scan Button
-          OutlinedButton.icon(
-            onPressed: () async {
-              final ip = manualPeerIPCtrl.text.trim();
-              if (ip.isEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: const Text("لطفا ابتدا IP پیر را وارد کنید", 
-                      style: TextStyle(fontFamily: 'Vazirmatn')),
-                    backgroundColor: Colors.red.withValues(alpha: 0.9),
-                  )
-                );
-                return;
-              }
-              
-              // Import the dialog
-              final selectedPort = await showDialog<int>(
-                context: context,
-                builder: (context) => PortScanDialog(
-                  peerIP: ip,
-                  vpnService: _vpnService,
+          // Info Text - Automatic Port Scanning
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.blue.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.blue.withValues(alpha: 0.3)),
+            ),
+            child: const Row(
+              children: [
+                Icon(Icons.info_outline, color: Colors.blueAccent, size: 18),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    "سیستم به صورت خودکار پورت‌های باز را پیدا می‌کند",
+                    style: TextStyle(
+                      color: Colors.blueAccent,
+                      fontSize: 11,
+                      fontFamily: 'Vazirmatn',
+                    ),
+                  ),
                 ),
-              );
-              
-              if (selectedPort != null) {
-                setState(() {
-                  manualPeerPortCtrl.text = selectedPort.toString();
-                });
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text("پورت $selectedPort انتخاب شد ✅", 
-                      style: const TextStyle(fontFamily: 'Vazirmatn')),
-                    backgroundColor: AppTheme.primaryYellow.withValues(alpha: 0.9),
-                  )
-                );
-              }
-            },
-            icon: const Icon(Icons.radar),
-            label: const Text("اسکن پورت‌ها", 
-              style: TextStyle(fontFamily: 'Vazirmatn')),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: AppTheme.primaryYellow,
-              side: BorderSide(color: AppTheme.primaryYellow.withValues(alpha: 0.5)),
-              padding: const EdgeInsets.symmetric(vertical: 14),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-              ),
+              ],
             ),
           ),
-          const SizedBox(height: 24),
+          const SizedBox(height: 16),
           
           // Connect Button
           SizedBox(
@@ -1027,7 +1154,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
                 children: [
                   Icon(Icons.link),
                   SizedBox(width: 10),
-                  Text("????? ?? ????", style: TextStyle(
+                  Text("اتصال به دوست", style: TextStyle(
                     fontWeight: FontWeight.bold, fontSize: 16, fontFamily: 'Vazirmatn'
                   )),
                 ],
@@ -1052,7 +1179,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
         filter: ImageFilter.blur(sigmaX: 5, sigmaY: 5),
         child: TextField(
           controller: controller,
-          style: const TextStyle(color: Colors.white, fontFamily: 'Courier'),
+          style: const TextStyle(color: Colors.white, fontFamily: 'Vazirmatn'),
           keyboardType: isNumber ? TextInputType.number : TextInputType.text,
           decoration: InputDecoration(
             labelText: label,
@@ -1097,7 +1224,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
             children: [
               Icon(Icons.lock, color: Colors.greenAccent, size: 16),
               SizedBox(width: 8),
-              Text("???? ?????? ??", style: TextStyle(
+              Text("شبکه امن‌تر شد", style: TextStyle(
                 color: Colors.greenAccent, fontFamily: 'Vazirmatn', fontWeight: FontWeight.bold
               )),
             ],
@@ -1110,14 +1237,14 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
           children: [
             Expanded(child: _buildStatTile(
               icon: Icons.download, 
-              label: "??????", 
+              label: "دانلود", 
               value: downloadSpeed,
               color: Colors.cyanAccent
             )),
             const SizedBox(width: 12),
             Expanded(child: _buildStatTile(
               icon: Icons.upload, 
-              label: "?????", 
+              label: "آپلود", 
               value: uploadSpeed,
               color: AppTheme.primaryYellow
             )),
@@ -1142,7 +1269,7 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
               children: [
                 Icon(Icons.power_settings_new, size: 20),
                 SizedBox(width: 8),
-                Text("??? ?????", style: TextStyle(fontFamily: 'Vazirmatn', fontWeight: FontWeight.bold)),
+                Text("قطع اتصال", style: TextStyle(fontFamily: 'Vazirmatn', fontWeight: FontWeight.bold)),
               ],
             )
           ),
@@ -1197,20 +1324,19 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
             child: Row(
               children: [
                 Expanded(
-                  child: _buildMainButton("??????", Icons.wifi_tethering, true, _startHosting),
+                  child: _buildMainButton("هاست", Icons.wifi_tethering, true, _startHosting),
                 ),
                 const SizedBox(width: 14),
                 Expanded(
-                  child: _buildMainButton("?????", Icons.login, false, _startJoining),
+                  child: _buildMainButton("جوین", Icons.login, false, _startJoining),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 16),
           TextButton.icon(
             onPressed: _startManual,
             icon: const Icon(Icons.settings_ethernet, color: Colors.white24, size: 16),
-            label: const Text("????? ???? (??????? ???)", style: TextStyle(
+            label: const Text("اتصال دستی (پیشرفته)", style: TextStyle(
               color: Colors.white24, fontSize: 11, fontFamily: 'Vazirmatn'
             )),
           )
@@ -1261,9 +1387,9 @@ class _DashboardScreenState extends State<DashboardScreen> with TickerProviderSt
       child: GridView.count(
         shrinkWrap: true,
         crossAxisCount: 3,
-        childAspectRatio: 1.3,
-        mainAxisSpacing: 12,
-        crossAxisSpacing: 12,
+        childAspectRatio: 1.7,
+      mainAxisSpacing: 8,
+      crossAxisSpacing: 8,
         physics: const NeverScrollableScrollPhysics(),
         children: [
           ...List.generate(9, (i) => _buildNumKey("${i + 1}")),
@@ -1350,3 +1476,5 @@ class GridPatternPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
+
+

@@ -28,6 +28,9 @@ type KeepAliveManager struct {
 	
 	// Stats
 	latencyMs      atomic.Int64
+	
+	// UPnP refresh callback
+	upnpRefresh    func()
 }
 
 func NewKeepAliveManager(interval time.Duration) *KeepAliveManager {
@@ -75,6 +78,7 @@ func (k *KeepAliveManager) Start() {
 	
 	ticker := time.NewTicker(k.interval)
 	roamingTicker := time.NewTicker(30 * time.Second) // Check roaming every 30s
+	upnpTicker := time.NewTicker(15 * time.Minute)    // Refresh UPnP every 15 minutes
 
 	go func() {
 		fmt.Println("[KeepAlive] Service started")
@@ -84,9 +88,15 @@ func (k *KeepAliveManager) Start() {
 				k.sendHeartbeat()
 			case <-roamingTicker.C:
 				k.checkRoaming()
+			case <-upnpTicker.C:
+				// Silently refresh UPnP mapping
+				if k.upnpRefresh != nil {
+					k.upnpRefresh()
+				}
 			case <-k.stopChan:
 				ticker.Stop()
 				roamingTicker.Stop()
+				upnpTicker.Stop()
 				k.mu.Lock()
 				k.running = false
 				k.mu.Unlock()
@@ -175,6 +185,17 @@ func (k *KeepAliveManager) listenForPong() {
 }
 
 func (k *KeepAliveManager) checkRoaming() {
+	// 🔥 DISABLED: Roaming check causes port changes!
+	// Each GetPublicSocket() creates a NEW socket with a NEW port
+	// This breaks NAT mapping and causes "Roaming detected" false positives
+	// 
+	// Solution: Only check if connection is actually dead (via missed pings)
+	// Don't proactively check for IP changes - it causes more problems than it solves
+	
+	fmt.Println("[KeepAlive] Roaming check skipped (prevents port changes)")
+	return
+	
+	/* ORIGINAL CODE - DISABLED
 	// Use STUN to detect if our public IP changed
 	conn, ip, port, err := GetPublicSocket()
 	if err != nil {
@@ -200,4 +221,12 @@ func (k *KeepAliveManager) checkRoaming() {
 	k.mu.Lock()
 	k.lastPublicIP = newAddr
 	k.mu.Unlock()
+	*/
+}
+
+// SetUPnPRefresh sets a callback to refresh UPnP port mappings
+func (k *KeepAliveManager) SetUPnPRefresh(callback func()) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.upnpRefresh = callback
 }

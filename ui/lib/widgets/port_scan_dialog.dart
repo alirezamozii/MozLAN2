@@ -1,18 +1,21 @@
-import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import '../core/theme.dart';
 import '../services/vpn_service.dart';
 
 class PortScanDialog extends StatefulWidget {
   final String peerIP;
   final VpnService vpnService;
+  final int? initialPort; // پورتی که کاربر وارد کرده
+  final bool autoScan; // آیا به صورت خودکار اسکن شود؟
   
-  const PortScanDialog({
+const PortScanDialog({
     super.key,
     required this.peerIP,
     required this.vpnService,
+    this.initialPort,
+    this.autoScan = false,
   });
+
 
   @override
   State<PortScanDialog> createState() => _PortScanDialogState();
@@ -34,12 +37,12 @@ class _PortScanDialogState extends State<PortScanDialog> {
           color: AppTheme.backgroundBlack,
           borderRadius: BorderRadius.circular(20),
           border: Border.all(
-            color: AppTheme.primaryYellow.withValues(alpha: 0.3),
+            color: AppTheme.primaryYellow.withOpacity(0.3),
             width: 2,
           ),
           boxShadow: [
             BoxShadow(
-              color: AppTheme.primaryYellow.withValues(alpha: 0.2),
+              color: AppTheme.primaryYellow.withOpacity(0.2),
               blurRadius: 30,
               spreadRadius: 5,
             ),
@@ -54,7 +57,7 @@ class _PortScanDialogState extends State<PortScanDialog> {
                 Container(
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
-                    color: AppTheme.primaryYellow.withValues(alpha: 0.1),
+                    color: AppTheme.primaryYellow.withOpacity(0.1),
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: const Icon(
@@ -80,9 +83,9 @@ class _PortScanDialogState extends State<PortScanDialog> {
                       Text(
                         widget.peerIP,
                         style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.5),
+                          color: Colors.white.withOpacity(0.5),
                           fontSize: 12,
-                          fontFamily: 'Courier',
+                          fontFamily: 'Vazirmatn',
                         ),
                       ),
                     ],
@@ -101,7 +104,7 @@ class _PortScanDialogState extends State<PortScanDialog> {
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.05),
+                color: Colors.white.withOpacity(0.05),
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Row(
@@ -145,10 +148,10 @@ class _PortScanDialogState extends State<PortScanDialog> {
                 constraints: const BoxConstraints(maxHeight: 200),
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
-                  color: AppTheme.primaryYellow.withValues(alpha: 0.05),
+                  color: AppTheme.primaryYellow.withOpacity(0.05),
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(
-                    color: AppTheme.primaryYellow.withValues(alpha: 0.2),
+                    color: AppTheme.primaryYellow.withOpacity(0.2),
                   ),
                 ),
                 child: Column(
@@ -228,7 +231,7 @@ class _PortScanDialogState extends State<PortScanDialog> {
                     style: OutlinedButton.styleFrom(
                       foregroundColor: Colors.white70,
                       side: BorderSide(
-                        color: Colors.white.withValues(alpha: 0.2),
+                        color: Colors.white.withOpacity(0.2),
                       ),
                       padding: const EdgeInsets.symmetric(vertical: 16),
                       shape: RoundedRectangleBorder(
@@ -264,7 +267,7 @@ class _PortScanDialogState extends State<PortScanDialog> {
     );
   }
   
-  void _quickScan() async {
+  Future<void> _quickScan() async {
     setState(() {
       _isScanning = true;
       _status = "در حال اسکن سریع...";
@@ -281,6 +284,7 @@ class _PortScanDialogState extends State<PortScanDialog> {
         _openPorts = portsStr.split(',').map((e) => int.parse(e)).toList();
       }
       
+      if (!mounted) return;
       setState(() {
         _isScanning = false;
         _status = count > 0 
@@ -288,6 +292,7 @@ class _PortScanDialogState extends State<PortScanDialog> {
             : "هیچ پورت بازی پیدا نشد ❌";
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isScanning = false;
         _status = "خطا در اسکن: $e";
@@ -295,7 +300,7 @@ class _PortScanDialogState extends State<PortScanDialog> {
     }
   }
   
-  void _fullScan() async {
+  Future<void> _fullScan() async {
     setState(() {
       _isScanning = true;
       _status = "در حال اسکن کامل... (ممکنه چند ثانیه طول بکشه)";
@@ -312,6 +317,7 @@ class _PortScanDialogState extends State<PortScanDialog> {
         _openPorts = portsStr.split(',').map((e) => int.parse(e)).toList();
       }
       
+      if (!mounted) return;
       setState(() {
         _isScanning = false;
         _status = count > 0 
@@ -319,6 +325,7 @@ class _PortScanDialogState extends State<PortScanDialog> {
             : "هیچ پورت بازی پیدا نشد ❌";
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isScanning = false;
         _status = "خطا در اسکن: $e";
@@ -326,3 +333,4 @@ class _PortScanDialogState extends State<PortScanDialog> {
     }
   }
 }
+

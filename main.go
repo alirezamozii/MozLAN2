@@ -172,4 +172,30 @@ func GetOpenPorts(ip *C.char) *C.char {
 	return C.CString("")
 }
 
+//export GetCoreLogs
+// GetCoreLogs returns all logs from the Go core as a string
+func GetCoreLogs() *C.char {
+	logs := core.GetLogger().GetLogs()
+	return C.CString(logs)
+}
+
+//export GetLatestCoreLogs
+// GetLatestCoreLogs returns the last N logs
+func GetLatestCoreLogs(count int) *C.char {
+	logs := core.GetLogger().GetLatestLogs(count)
+	return C.CString(logs)
+}
+
+//export GetCoreLogCount
+// GetCoreLogCount returns the number of logs
+func GetCoreLogCount() int {
+	return core.GetLogger().GetLogCount()
+}
+
+//export ClearCoreLogs
+// ClearCoreLogs clears all logs
+func ClearCoreLogs() {
+	core.GetLogger().Clear()
+}
+
 func main() {}

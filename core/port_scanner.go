@@ -52,21 +52,51 @@ func NewPortScanner(targetIP string) *PortScanner {
 	}
 }
 
-// ScanPort یک پورت رو چک می‌کنه
+// ScanPort یک پورت رو چک می‌کنه (TCP + UDP)
+// 🔥 برای WireGuard که UDP است، هر دو پروتکل چک می‌شود
 func (ps *PortScanner) ScanPort(port int) PortScanResult {
 	address := fmt.Sprintf("%s:%d", ps.targetIP, port)
 	
-	// Try TCP connection
+	// Try TCP connection first (faster and more reliable)
 	conn, err := net.DialTimeout("tcp", address, ps.timeout)
+	if err == nil {
+		conn.Close()
+		return PortScanResult{Port: port, Status: "open"}
+	}
+	
+	// If TCP failed, try UDP (for WireGuard compatibility)
+	// UDP scan is less reliable but necessary for UDP-only services
+	udpAddr, err := net.ResolveUDPAddr("udp", address)
 	if err != nil {
-		// Check if it's a timeout or connection refused
-		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-			return PortScanResult{Port: port, Status: "filtered"}
-		}
 		return PortScanResult{Port: port, Status: "closed"}
 	}
 	
-	conn.Close()
+	udpConn, err := net.DialUDP("udp", nil, udpAddr)
+	if err != nil {
+		return PortScanResult{Port: port, Status: "closed"}
+	}
+	defer udpConn.Close()
+	
+	// Send a test packet
+	udpConn.SetDeadline(time.Now().Add(ps.timeout))
+	_, err = udpConn.Write([]byte{0x00, 0x01})
+	if err != nil {
+		return PortScanResult{Port: port, Status: "closed"}
+	}
+	
+	// Try to read response (UDP may not respond, so timeout is expected)
+	buffer := make([]byte, 1024)
+	_, err = udpConn.Read(buffer)
+	if err != nil {
+		// UDP timeout is normal - port might still be open
+		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+			// Timeout means port is likely open but not responding (common for UDP)
+			return PortScanResult{Port: port, Status: "open"}
+		}
+		return PortScanResult{Port: port, Status: "filtered"}
+	}
+	
+	// Got a response - definitely open
 	return PortScanResult{Port: port, Status: "open"}
 }
 

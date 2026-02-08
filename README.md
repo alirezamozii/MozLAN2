@@ -99,12 +99,18 @@ MozLAN is a dedicated peer-to-peer (P2P) connection tool for gamers that creates
 git clone https://github.com/yourusername/MozLAN.git
 cd MozLAN
 
-# Build هسته Go
-cd scripts
-./build.bat
+# Build هسته Go (اندروید)
+powershell scripts/build_android_libs.ps1
 
-# اجرای Flutter
-cd ../ui
+# Build هسته Go (ویندوز)
+powershell scripts/build_windows_libs.ps1
+
+# اجرای Flutter (اندروید)
+cd ui
+flutter build apk --release
+
+# اجرای Flutter (ویندوز)
+cd ui
 flutter run -d windows
 ```
 

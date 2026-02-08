@@ -106,3 +106,26 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# Copy mozlan_core.dll from parent directory (MozLAN root)
+# Get absolute path to MozLAN root directory
+get_filename_component(MOZLAN_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+
+set(MOZLAN_CORE_DLL "${MOZLAN_ROOT_DIR}/mozlan_core.dll")
+if(EXISTS "${MOZLAN_CORE_DLL}")
+  install(FILES "${MOZLAN_CORE_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+  message(STATUS "MozLAN: Will copy mozlan_core.dll from ${MOZLAN_CORE_DLL}")
+else()
+  message(WARNING "MozLAN: mozlan_core.dll not found at ${MOZLAN_CORE_DLL}")
+endif()
+
+# Copy wintun.dll from parent directory
+set(WINTUN_DLL "${MOZLAN_ROOT_DIR}/wintun.dll")
+if(EXISTS "${WINTUN_DLL}")
+  install(FILES "${WINTUN_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+  message(STATUS "MozLAN: Will copy wintun.dll from ${WINTUN_DLL}")
+else()
+  message(WARNING "MozLAN: wintun.dll not found at ${WINTUN_DLL}")
+endif()
